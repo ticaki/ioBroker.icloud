@@ -306,6 +306,9 @@ class iCloudService extends import_node_events.default {
       const buildSessionAuthHeaders = () => ({
         ...import_consts.AUTH_HEADERS,
         "X-Apple-OAuth-State": clientId,
+        // Required since 2026-12-11: without it Apple answers signin/init with a bare
+        // HTML 503 for every account (same fix as pyicloud / icloudpd 1.36.2).
+        "X-Apple-Frame-Id": clientId,
         ...this.authStore.scnt ? { scnt: this.authStore.scnt } : {},
         ...this.authStore.sessionId ? { "X-Apple-ID-Session-Id": this.authStore.sessionId } : {}
       });
