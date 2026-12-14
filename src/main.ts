@@ -3985,6 +3985,19 @@ class Icloud extends utils.Adapter {
         if (typeof obj !== 'object') {
             return;
         }
+        // Handlers call icloud.getService() synchronously, which throws while the adapter is not
+        // (yet) authenticated. Uncaught, that became an unhandled rejection that crashed the adapter
+        // into a restart loop whenever another adapter polled via sendTo during a failed login.
+        try {
+            this.dispatchMessage(obj);
+        } catch (err) {
+            const error = err instanceof Error ? err.message : String(err);
+            this.log.warn(`Message "${obj.command}" failed: ${error}`);
+            this.sendCallback(obj, { success: false, error });
+        }
+    }
+
+    private dispatchMessage(obj: ioBroker.Message): void {
         // Some commands (e.g. getDevices) send no payload — only reject truly absent messages
         // for commands that require one.
         const requiresPayload = [
