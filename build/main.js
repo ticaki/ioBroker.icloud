@@ -3402,6 +3402,15 @@ class Icloud extends utils.Adapter {
     if (typeof obj !== "object") {
       return;
     }
+    try {
+      this.dispatchMessage(obj);
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      this.log.warn(`Message "${obj.command}" failed: ${error}`);
+      this.sendCallback(obj, { success: false, error });
+    }
+  }
+  dispatchMessage(obj) {
     const requiresPayload = [
       "submitMfa",
       "createReminder",

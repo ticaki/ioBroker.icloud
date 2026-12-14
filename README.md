@@ -47,6 +47,8 @@ The adapter accesses Apple's iCloud services using the same APIs that are used b
 	### **WORK IN PROGRESS**
 -->
 ### **WORK IN PROGRESS**
+* (ticaki) fixed: login fails with `SRP init failed (503)` since 2026-12-11 — Apple now requires the `X-Apple-Frame-Id` header on the sign-in requests (fixes #136)
+* (ticaki) fixed: a `sendTo` request (e.g. calendar events or reminders) arriving while the adapter is not logged in no longer crashes the adapter into a restart loop; it is answered with an error instead
 * (ticaki) new: when an Apple account has more than one trusted phone number, the instance configuration now offers them for selection before the SMS code is requested — Apple confirms a request to its own default number with `HTTP 200` even when that number is no longer reachable, so no SMS arriving was indistinguishable from a broken request
 * (ticaki) fixed: the SMS request now carries the `nonFTEU` flag and the full retry payload of the *selected* number instead of always those of Apple's default
 * (ticaki) new: the log and the admin UI name the number a code was actually requested for, and the log lists the account's remaining trusted numbers when the SMS does not arrive
