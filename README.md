@@ -46,7 +46,7 @@ The adapter accesses Apple's iCloud services using the same APIs that are used b
 	Placeholder for the next version (at the beginning of the line):
 	### **WORK IN PROGRESS**
 -->
-### **WORK IN PROGRESS**
+### 2.2.0 (2026-12-14)
 * (ticaki) fixed: login fails with `SRP init failed (503)` since 2026-12-11 — Apple now requires the `X-Apple-Frame-Id` header on the sign-in requests (fixes #136)
 * (ticaki) fixed: a `sendTo` request (e.g. calendar events or reminders) arriving while the adapter is not logged in no longer crashes the adapter into a restart loop; it is answered with an error instead
 * (jbraeuer) fixed: `photosDownload` took minutes per photo in large libraries, because it paged through 'All Photos' to find the id (and again for every fallback version). Photos returned by `photosGetPhotos` are now kept (up to 5000) and downloaded with one request; a failed download (e.g. expired URL) falls back to the old lookup. A non-OK download response now raises an error instead of returning an error page as image data
@@ -75,10 +75,6 @@ The adapter accesses Apple's iCloud services using the same APIs that are used b
 
 ### 2.0.6 (2026-09-10)
 * (ticaki) fixed: an MFA code requested via SMS was rejected with Apple error -21669 ("incorrect verification code") on accounts whose trusted phone number Apple reports with `pushMode: "voice"` — the code was submitted with `mode: "voice"` although Apple had confirmed SMS delivery for the request; the verification now repeats the channel and the phone payload that Apple accepted for the code request
-
-### 2.0.5 (2026-09-06)
-* (ticaki) new: when Apple refuses `/ca/startup`, the titles, colours and flags of the reconstructed calendars are now fetched separately via `/ca/collections` — such calendars only appeared under their guid before, and a list answer also brings back calendars that have no event in the queried range
-* (ticaki) changed: the warning about a reconstructed calendar list now states how many calendars could be completed with their real metadata, and a title delivered by Apple is no longer overwritten by the one stored from an earlier refresh
 
 Older changes are listed in [CHANGELOG_OLD.md](CHANGELOG_OLD.md).
 
