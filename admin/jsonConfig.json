@@ -259,6 +259,10 @@
                     "text": "calendarAgendaHeader",
                     "newLine": true,
                     "xs": 12,
+                    "sm": 12,
+                    "md": 12,
+                    "lg": 12,
+                    "xl": 12,
                     "style": {
                         "fontWeight": "bold",
                         "marginTop": 8
@@ -308,8 +312,8 @@
                     "xs": 12,
                     "sm": 12,
                     "md": 4,
-                    "lg": 6,
-                    "xl": 6,
+                    "lg": 4,
+                    "xl": 4,
                     "default": [],
                     "disabled": "!data.calendarEnabled"
                 },
