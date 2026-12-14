@@ -18,6 +18,17 @@ import { GeoLookup } from './lib/geo';
 import { ExternalGeocoder } from './lib/geocoding';
 
 /** Best-effort human-readable names for Apple FindMy feature flags (not officially documented). */
+/** Delays before a session recovery re-authenticates: fast first, then backing off so Apple is not hammered. */
+const SESSION_RECOVERY_DELAYS_MS = [10_000, 60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
+/** A recovery this long after the previous one is treated as a fresh incident (backoff restarts). */
+const SESSION_RECOVERY_RESET_MS = 60 * 60_000;
+/**
+ * Recoveries in a row (each re-triggered within SESSION_RECOVERY_RESET_MS of the previous one)
+ * before giving up. Every recovery is a full password login; an endless series of them is what
+ * makes Apple lock the account (-20209), so the instance stops instead.
+ */
+const SESSION_RECOVERY_MAX_ATTEMPTS = SESSION_RECOVERY_DELAYS_MS.length;
+
 const FINDMY_FEATURE_NAMES: Record<string, string> = {
     BTR: 'Battery Reporting',
     LLC: 'Low-power Location Capability',
@@ -317,6 +328,12 @@ class Icloud extends utils.Adapter {
     /** True while a security-key authentication run is in flight — prevents concurrent starts. */
     private securityKeyAuthRunning = false;
     private sessionRecoveryInProgress = false;
+    /** Consecutive session recoveries — drives the re-auth backoff */
+    private sessionRecoveryAttempts = 0;
+    /** Set once terminateForLockedAccount() runs — the lock surfaces through several paths */
+    private accountLockedTerminating = false;
+    /** Timestamp of the last triggered session recovery */
+    private sessionRecoveryLastAt = 0;
     private calendarRefreshTimer: ioBroker.Timeout | null | undefined = null;
     private calendarMidnightTimer: ioBroker.Timeout | null | undefined = null;
     private remindersRefreshTimer: ioBroker.Timeout | null | undefined = null;
@@ -886,6 +903,11 @@ class Icloud extends utils.Adapter {
             const msg = (err as Error)?.message ?? String(err);
             // For handled retry cases the catch block already emits the appropriate warn/info log —
             // suppress the redundant error log so the log stays clean on auto-recovery.
+            if (msg.startsWith('ACCOUNT_LOCKED')) {
+                // Also raised from accountLogin, which no caller awaits — stop here, not in a catch.
+                this.terminateForLockedAccount(msg);
+                return;
+            }
             const isHandledRetry = msg.startsWith('STALE_SESSION_401') || msg.startsWith('RATE_LIMITED');
             if (isHandledRetry) {
                 this.log.debug(
@@ -909,7 +931,9 @@ class Icloud extends utils.Adapter {
             this.log.debug(`authenticate() returned — status: ${this.icloud.status}`);
         } catch (err) {
             const msg = (err as Error)?.message ?? String(err);
-            if (msg.startsWith('RATE_LIMITED')) {
+            if (msg.startsWith('ACCOUNT_LOCKED')) {
+                // Handled by the 'Error' listener (terminateForLockedAccount) — never retry.
+            } else if (msg.startsWith('RATE_LIMITED')) {
                 const retryMinutes = 61; // Apple seems to use a 1-hour rate limit, but we add a buffer to be safe
                 const retryTime = new Date(new Date().getTime() + retryMinutes * 60 * 1000);
                 this.log.warn(`Apple rate limit detected — next attempt at ${retryTime.toISOString()}`);
@@ -953,6 +977,75 @@ class Icloud extends utils.Adapter {
     }
 
     /**
+     * Accept updated iCloud terms on the account holder's behalf (config option
+     * `acceptTermsAutomatically`). Returns true when Apple confirmed the acceptance.
+     */
+    private async acceptUpdatedTerms(): Promise<boolean> {
+        if (!this.icloud) {
+            return false;
+        }
+        this.log.warn(
+            'Apple has published updated iCloud terms and conditions — accepting them automatically as configured',
+        );
+        try {
+            const accepted = await this.icloud.acceptUpdatedTerms();
+            if (accepted) {
+                this.log.info('Updated iCloud terms and conditions accepted');
+            } else {
+                this.log.warn('Apple still reports the iCloud terms as not accepted after the automatic acceptance');
+            }
+            return accepted;
+        } catch (err) {
+            this.log.error(`Accepting the updated iCloud terms failed: ${(err as Error)?.message ?? String(err)}`);
+            return false;
+        }
+    }
+
+    /**
+     * Stop the instance because Apple requires the account holder to accept updated iCloud terms.
+     * Nothing the adapter does can repair this, so it exits without restart (the user restarts
+     * the instance after accepting the terms) and says exactly what to do.
+     */
+    private terminateForUpdatedTerms(): void {
+        this.log.error(
+            'Apple has published updated iCloud terms and conditions that this account has not accepted yet — ' +
+                'Apple rejects service requests (Find My answers HTTP 450) until they are accepted. ' +
+                'Sign in at https://www.icloud.com or confirm the "New iCloud Terms and Conditions" prompt on one of your Apple devices, then start this instance again. ' +
+                'Alternatively enable "Accept updated iCloud terms automatically" in the instance settings.',
+        );
+        void this.setState('info.connection', false, true);
+        this.icloud = null;
+        this.terminate(
+            'updated iCloud terms and conditions must be accepted by the account holder',
+            utils.EXIT_CODES.ADAPTER_REQUESTED_TERMINATION,
+        );
+    }
+
+    /**
+     * Stop the instance because Apple has locked the account (service error -20209).
+     * Every further login attempt only prolongs the lock, so the instance exits without restart;
+     * the user unlocks the account at iForgot, updates the password if Apple demanded a new one
+     * and starts the instance again.
+     *
+     * @param detail - The ACCOUNT_LOCKED error message, for the debug log.
+     */
+    private terminateForLockedAccount(detail: string): void {
+        if (this.accountLockedTerminating) {
+            return;
+        }
+        this.accountLockedTerminating = true;
+        this.log.error(
+            'Apple has locked this Apple Account for security reasons (Apple error -20209) — the adapter stops all login attempts, ' +
+                'because every further attempt only prolongs the lock. ' +
+                'Unlock the account at https://iforgot.apple.com, enter the new password in the instance settings if Apple asked you to change it, then start this instance again.',
+        );
+        this.log.debug(`Account lock details: ${detail}`);
+        void this.setState('info.connection', false, true);
+        this.icloud = null;
+        this.terminate('Apple Account is locked', utils.EXIT_CODES.ADAPTER_REQUESTED_TERMINATION);
+    }
+
+    /**
      * Triggers a full re-authentication when the iCloud session is permanently dead.
      * Called when a service (FindMy, Reminders, …) detects that refreshWebservices()
      * could not recover the session. Prevents duplicate concurrent recovery attempts.
@@ -964,8 +1057,39 @@ class Icloud extends utils.Adapter {
             return;
         }
         this.sessionRecoveryInProgress = true;
-        this.log.warn(`iCloud session permanently expired (${reason}) — triggering full re-authentication in 10 s`);
+
+        // Backoff: a recovery that is re-triggered right after the previous one did not help.
+        // Start over after a quiet period so a session that expires days later is retried fast again.
+        const now = Date.now();
+        if (now - this.sessionRecoveryLastAt > SESSION_RECOVERY_RESET_MS) {
+            this.sessionRecoveryAttempts = 0;
+        }
+        this.sessionRecoveryLastAt = now;
+        if (this.sessionRecoveryAttempts >= SESSION_RECOVERY_MAX_ATTEMPTS) {
+            this.log.error(
+                `iCloud session keeps failing right after ${this.sessionRecoveryAttempts} re-authentications (${reason}) — ` +
+                    'stopping the instance so that repeated logins do not get the Apple Account locked. ' +
+                    'Check the iCloud account (e.g. sign in at https://www.icloud.com) and start this instance again.',
+            );
+            void this.setState('info.connection', false, true);
+            this.icloud = null;
+            this.terminate('iCloud session recovery failed repeatedly', utils.EXIT_CODES.ADAPTER_REQUESTED_TERMINATION);
+            return;
+        }
+        const delayMs =
+            SESSION_RECOVERY_DELAYS_MS[Math.min(this.sessionRecoveryAttempts, SESSION_RECOVERY_DELAYS_MS.length - 1)];
+        this.sessionRecoveryAttempts++;
+        const delayText = delayMs < 60_000 ? `${Math.round(delayMs / 1000)} s` : `${Math.round(delayMs / 60_000)} min`;
+        const attemptText = this.sessionRecoveryAttempts > 1 ? ` (attempt ${this.sessionRecoveryAttempts})` : '';
+        this.log.warn(
+            `iCloud session permanently expired (${reason}) — triggering full re-authentication in ${delayText}${attemptText}`,
+        );
         void this.setState('info.connection', false, true);
+
+        // Drop the session token + cookies (trust token stays, so no new MFA prompt). Without this
+        // the re-auth would validate the very same session token, get HTTP 200 from /validate and
+        // run into the identical service rejection again — an endless recovery loop.
+        this.icloud?.invalidateSession();
 
         // Null out the iCloud instance so pending refresh callbacks bail out early
         // (they all guard with `if (!this.icloud) return`).
@@ -1011,7 +1135,7 @@ class Icloud extends utils.Adapter {
             this.connectToiCloud().catch((err: unknown) => {
                 this.log.error(`Session recovery re-auth failed: ${(err as Error)?.message ?? String(err)}`);
             });
-        }, 10_000);
+        }, delayMs);
     }
 
     /**
@@ -1034,6 +1158,12 @@ class Icloud extends utils.Adapter {
 
         // ── Account info ──────────────────────────────────────────────────────
         const ds = info.dsInfo;
+        if (ds.locked) {
+            // Apple's own flag (iCloud3 reads it the same way); logins would fail with -20209 soon.
+            this.log.warn(
+                'Apple reports this Apple Account as locked — unlock it at https://iforgot.apple.com, otherwise the next login will fail',
+            );
+        }
         this.log.info(`Logged in as: ${ds.fullName ?? '(no name)'} (${ds.appleId ?? '(no appleId)'})`);
         this.log.info(`Country: ${ds.countryCode ?? '?'}, Locale: ${ds.locale ?? '?'}`);
         this.log.debug(`Full dsInfo: ${JSON.stringify(ds)}`);
@@ -1087,6 +1217,10 @@ class Icloud extends utils.Adapter {
             await this.initGeocoding();
             await this.loadFindMyIdMap();
             await this.refreshFindMyDevices(locationPoints);
+            if (!this.icloud) {
+                // refreshFindMyDevices() triggered a session recovery — the rest runs after re-auth
+                return;
+            }
             this.scheduleFindMyRefresh(locationPoints);
         }
 
@@ -1135,6 +1269,11 @@ class Icloud extends utils.Adapter {
         if (this.config.accountStorageEnabled) {
             await this.refreshAccountStorage();
             this.scheduleAccountStorageRefresh();
+        }
+
+        if (!this.icloud) {
+            // A service refresh above triggered a session recovery — do not report a working connection
+            return;
         }
 
         // ── Done: mark connection as established ──────────────────────────────
@@ -1567,9 +1706,20 @@ class Icloud extends utils.Adapter {
             }
         } catch (err) {
             this.log.warn(`FindMy refresh failed: ${(err as Error)?.message ?? String(err)}`);
-            // HTTP 450/421 propagates here only when refreshWebservices() also failed,
-            // meaning the session token itself is dead — trigger full re-authentication.
             if (err instanceof Error && /HTTP (421|450)/.test(err.message)) {
+                // Apple answers 450 while the account holder has not accepted updated iCloud terms —
+                // the session is fine, no re-authentication can fix this. Stop with a clear message
+                // instead of looping through recoveries.
+                if (this.icloud?.accountInfo?.termsUpdateNeeded) {
+                    if (this.config.acceptTermsAutomatically && (await this.acceptUpdatedTerms())) {
+                        // Terms accepted — the scheduled refresh picks up from here
+                        return;
+                    }
+                    this.terminateForUpdatedTerms();
+                    return;
+                }
+                // Otherwise HTTP 450/421 propagates here only when refreshWebservices() also failed,
+                // meaning the session token itself is dead — trigger full re-authentication.
                 this.triggerSessionRecovery(err.message);
             }
         } finally {
@@ -3673,8 +3823,23 @@ class Icloud extends utils.Adapter {
             this.log.info('Requesting MFA code via SMS...');
             this.icloud
                 .requestSmsMfaCode()
-                .then(() => {
-                    this.log.info('SMS code requested — check your phone and enter the code into mfa.code');
+                .then(phone => {
+                    // Naming the number matters when the account has several registered: Apple
+                    // confirms the request for its own default even when that number is unreachable.
+                    const target = phone?.obfuscatedNumber ?? phone?.numberWithDialCode;
+                    this.log.info(
+                        `SMS code requested${target ? ` for ${target}` : ''} — check your phone and enter the code into mfa.code`,
+                    );
+                    const others = (this.icloud?.trustedPhoneNumbers ?? []).filter(
+                        p => String(p.id) !== String(phone?.id),
+                    );
+                    if (others.length) {
+                        this.log.info(
+                            `No SMS arriving? This account has other trusted numbers (${others
+                                .map(p => p.obfuscatedNumber ?? p.numberWithDialCode ?? `id ${String(p.id)}`)
+                                .join(', ')}) — pick one in the instance configuration.`,
+                        );
+                    }
                 })
                 .catch((err: unknown) => {
                     this.log.error(`Failed to request SMS code: ${(err as Error)?.message ?? String(err)}`);
@@ -3820,6 +3985,19 @@ class Icloud extends utils.Adapter {
         if (typeof obj !== 'object') {
             return;
         }
+        // Handlers call icloud.getService() synchronously, which throws while the adapter is not
+        // (yet) authenticated. Uncaught, that became an unhandled rejection that crashed the adapter
+        // into a restart loop whenever another adapter polled via sendTo during a failed login.
+        try {
+            this.dispatchMessage(obj);
+        } catch (err) {
+            const error = err instanceof Error ? err.message : String(err);
+            this.log.warn(`Message "${obj.command}" failed: ${error}`);
+            this.sendCallback(obj, { success: false, error });
+        }
+    }
+
+    private dispatchMessage(obj: ioBroker.Message): void {
         // Some commands (e.g. getDevices) send no payload — only reject truly absent messages
         // for commands that require one.
         const requiresPayload = [
@@ -3959,6 +4137,10 @@ class Icloud extends utils.Adapter {
             securityKeySupported = cap.supported;
             securityKeyReason = cap.reason;
         }
+        // Apple may have several numbers registered for the account. It acknowledges an SMS to its
+        // own default with HTTP 200 even when that number is unreachable, so the UI offers the full
+        // list and the user picks — see requestSmsMfa / handleRequestSmsMfa.
+        const trustedPhones = mfaRequested && !securityKeyRequested ? (this.icloud?.trustedPhoneNumbers ?? []) : [];
         this.sendTo(
             obj.from,
             obj.command,
@@ -3971,6 +4153,7 @@ class Icloud extends utils.Adapter {
                 securityKeyStatusKey: this.securityKeyStatusKey,
                 securityKeyStatusDetail: this.securityKeyStatusDetail,
                 securityKeyRunning: this.securityKeyAuthRunning,
+                trustedPhones,
             },
             obj.callback,
         );
@@ -3988,12 +4171,23 @@ class Icloud extends utils.Adapter {
             }
             return;
         }
-        this.log.info('Admin UI: requesting MFA code via SMS');
+        // The UI sends the id of the number the user picked; without one Apple's default is used.
+        const message = obj.message as { phoneId?: number | string } | undefined;
+        const phoneId =
+            typeof message?.phoneId === 'number' || (typeof message?.phoneId === 'string' && message.phoneId)
+                ? message.phoneId
+                : undefined;
+        this.log.info(
+            `Admin UI: requesting MFA code via SMS${phoneId !== undefined ? ` to phone id ${String(phoneId)}` : ''}`,
+        );
         this.icloud
-            .requestSmsMfaCode()
-            .then(() => {
+            .requestSmsMfaCode(phoneId)
+            .then(phone => {
+                if (phone?.obfuscatedNumber) {
+                    this.log.info(`Admin UI: Apple accepted the SMS request for ${phone.obfuscatedNumber}`);
+                }
                 if (obj.callback) {
-                    this.sendTo(obj.from, obj.command, { success: true }, obj.callback);
+                    this.sendTo(obj.from, obj.command, { success: true, phone }, obj.callback);
                 }
             })
             .catch((err: unknown) => {
