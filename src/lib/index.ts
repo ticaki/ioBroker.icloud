@@ -6,8 +6,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { CookieJar } from 'tough-cookie';
 import { iCloudAuthenticationStore } from './auth/authStore';
-import { GSASRPAuthenticator } from './auth/iCSRPAuthenticator.js';
-import { classifySecurityKeyVerification, parseServiceErrors } from './auth/serviceErrors';
+import { GSASRPAuthenticator } from './auth/iCSRPAuthenticator';
+import {
+    classifySecurityKeyVerification,
+    ERROR_SIGNIN_REFUSED,
+    isSigninInitRefused,
+    parseServiceErrors,
+} from './auth/serviceErrors';
 import {
     detectFido2Support,
     listFido2Devices,
@@ -475,7 +480,9 @@ export default class iCloudService extends EventEmitter {
             if (this.authStore.sessionToken) {
                 try {
                     this._log(LogLevel.Debug, '[auth] Validating existing session token...');
-                    const validateResponse = await this.fetch('https://setup.icloud.com/setup/ws/1/validate', {
+                    const validateUrl = 'https://setup.icloud.com/setup/ws/1/validate';
+                    const sentCookies = this.authStore.cookieNamesFor(validateUrl);
+                    const validateResponse = await this.fetch(validateUrl, {
                         headers: this.authStore.getHeaders(),
                         method: 'POST',
                         body: 'null',
@@ -488,6 +495,7 @@ export default class iCloudService extends EventEmitter {
                         } catch {
                             /* ignore */
                         }
+                        this.authStore.saveCookieJar(this.options.username);
                         this.authStore.saveSession(this.options.username);
                         this._setState(iCloudServiceStatus.Trusted);
                         void this._getiCloudCookies();
@@ -495,7 +503,7 @@ export default class iCloudService extends EventEmitter {
                     }
                     this._log(
                         LogLevel.Debug,
-                        `[auth] Session token invalid (HTTP ${validateResponse.status}) — doing full signin`,
+                        `[auth] Session token invalid (HTTP ${validateResponse.status}) — doing full signin (cookies sent: ${sentCookies.join(', ') || 'none'})`,
                     );
                 } catch (e) {
                     this._log(LogLevel.Debug, '[auth] Session token check failed:', String(e));
@@ -528,7 +536,11 @@ export default class iCloudService extends EventEmitter {
                 // X-Apple-ID-Session-Id / aasp cookie) is still stuck in a half-finished 2FA phase —
                 // e.g. after an aborted MFA prompt or an adapter update. Retry once from scratch with
                 // that session discarded; the trust token survives so MFA can still be skipped.
-                for (let attempt = 0; attempt < 2; attempt++) {
+                // 400 / -900007 is retried once as well, but the other way round: the retry has to
+                // continue the session of the refusal (see isSigninInitRefused).
+                let conflictRetried = false;
+                let refusalRetried = false;
+                for (;;) {
                     const authenticator = new GSASRPAuthenticator(username);
                     const initData = await authenticator.getInit();
                     this._log(LogLevel.Debug, '[auth] SRP init → POST', `${AUTH_ENDPOINT}signin/init`);
@@ -552,7 +564,34 @@ export default class iCloudService extends EventEmitter {
                     if (isAccountLockedBody(initBody)) {
                         throw accountLockedError(initBody);
                     }
-                    if (initRaw.status === 409 && attempt === 0) {
+                    if (isSigninInitRefused(initRaw.status, initBody)) {
+                        if (!refusalRetried && !initRaw.headers.has('retry-after')) {
+                            refusalRetried = true;
+                            this._log(
+                                LogLevel.Debug,
+                                `[auth] SRP init refused by Apple (${ERROR_SIGNIN_REFUSED}) — repeating it once with the session headers of the refusal`,
+                            );
+                            this.authStore.extractSessionHeaders(initRaw);
+                            continue;
+                        }
+                        // Refused twice: let the delayed retry start without the old session data.
+                        this.authStore.clearStaleSession(this.options.username);
+                        throw new Error(
+                            `RATE_LIMITED: Apple refused to start the login (HTTP 400, Apple error ${ERROR_SIGNIN_REFUSED})`,
+                        );
+                    }
+                    if (initRaw.status >= 500) {
+                        // Same as on signin/complete: keep the session Apple handed out, try again later.
+                        this.authStore.extractSessionHeaders(initRaw);
+                        this.authStore.saveCookieJar(this.options.username);
+                        this.authStore.saveSession(this.options.username);
+                        this._log(LogLevel.Debug, '[auth] SRP init response body:', initBody.slice(0, 300));
+                        throw new Error(
+                            `RATE_LIMITED: Apple has temporarily blocked the login (HTTP ${initRaw.status} on signin/init)`,
+                        );
+                    }
+                    if (initRaw.status === 409 && !conflictRetried) {
+                        conflictRetried = true;
                         const staleBody = initBody.slice(0, 200);
                         this._log(
                             LogLevel.Debug,
@@ -678,6 +717,7 @@ export default class iCloudService extends EventEmitter {
                         } catch {
                             /* ignore */
                         }
+                        this.authStore.saveCookieJar(this.options.username);
                         this.authStore.saveSession(this.options.username);
                         this._setState(iCloudServiceStatus.Ready);
                     } else {
@@ -738,7 +778,7 @@ export default class iCloudService extends EventEmitter {
                     this.authStore.saveCookieJar(this.options.username);
                     this.authStore.saveSession(this.options.username);
                     throw new Error(
-                        'RATE_LIMITED: Apple has temporarily blocked the login (HTTP 503). Please wait 30–60 minutes and try again.',
+                        'RATE_LIMITED: Apple has temporarily blocked the login (HTTP 503 on signin/complete)',
                     );
                 }
 
@@ -1546,6 +1586,9 @@ export default class iCloudService extends EventEmitter {
                     } catch (e) {
                         this._log(LogLevel.Warning, 'Could not get PCS state:', e);
                     }
+                    if (this.options.username) {
+                        this.authStore.saveCookieJar(this.options.username);
+                    }
 
                     this._setState(iCloudServiceStatus.Ready);
                 } else {
@@ -1781,6 +1824,7 @@ export default class iCloudService extends EventEmitter {
                     /* ignore JSON parse failure */
                 }
                 if (this.options.username) {
+                    this.authStore.saveCookieJar(this.options.username);
                     this.authStore.saveSession(this.options.username);
                 }
                 this._log(LogLevel.Debug, '[keepalive] /validate → session still valid');

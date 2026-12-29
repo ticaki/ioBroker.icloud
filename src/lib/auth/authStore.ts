@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { Cookie, CookieJar } from 'tough-cookie';
+import type { CookieJar } from 'tough-cookie';
+import { Cookie } from 'tough-cookie';
 import type iCloudService from '..';
 import { AUTH_HEADERS, DEFAULT_HEADERS } from '../consts';
 import { LogLevel } from '../index';
@@ -169,16 +170,25 @@ export class iCloudAuthenticationStore {
         const jarPath = this._jarPath(account);
         try {
             const raw = JSON.parse(fs.readFileSync(jarPath, 'utf8'));
-            const loaded = CookieJar.deserializeSync(raw);
-            for (const c of (loaded.toJSON() as any).cookies ?? []) {
-                try {
-                    this.cookieJar.setCookieSync(
-                        `${c.key}=${c.value}; Domain=${c.domain}; Path=${c.path || '/'}`,
-                        `https://${c.domain}`,
-                    );
-                } catch {
-                    /* skip invalid */
+            for (const serialized of raw?.cookies ?? []) {
+                const cookie = Cookie.fromJSON(serialized);
+                if (!cookie?.domain || !cookie.path) {
+                    continue;
                 }
+                // tough-cookie keeps a cookie Apple deleted (Expires in the past) in the jar and only
+                // filters it on access. Restoring it without its expiry would send it again — empty
+                // or outdated — on every request.
+                if ((cookie.expiryTime() ?? Infinity) <= Date.now()) {
+                    continue;
+                }
+                // Jars written by adapter versions <= 2.2.0 already lost the expiry of such cookies;
+                // the empty value is what is left to recognise them by.
+                if (cookie.value === '' || cookie.value === '""') {
+                    continue;
+                }
+                // Straight into the store, so that Expires, Secure and the host-only flag survive.
+                // The default MemoryCookieStore completes synchronously.
+                void this.cookieJar.store.putCookie(cookie);
             }
             this._log(LogLevel.Debug, '[authStore] Cookie jar loaded from disk');
             return;
@@ -209,6 +219,19 @@ export class iCloudAuthenticationStore {
         };
         tryMigrate(`${base}.cookies`, 'setup.icloud.com');
         tryMigrate(`${base}.auth-cookies`, 'idmsa.apple.com');
+    }
+
+    /**
+     * Names (never values) of the cookies that would be sent to a URL — for the debug log.
+     *
+     * @param url - The request URL.
+     */
+    cookieNamesFor(url: string): string[] {
+        try {
+            return this.cookieJar.getCookiesSync(url).map(c => c.key);
+        } catch {
+            return [];
+        }
     }
 
     /**

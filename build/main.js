@@ -31,6 +31,7 @@ var import_geocoding = require("./lib/geocoding");
 const SESSION_RECOVERY_DELAYS_MS = [1e4, 6e4, 5 * 6e4, 15 * 6e4, 30 * 6e4];
 const SESSION_RECOVERY_RESET_MS = 60 * 6e4;
 const SESSION_RECOVERY_MAX_ATTEMPTS = SESSION_RECOVERY_DELAYS_MS.length;
+const FINDMY_MISSING_GRACE_MS = 7 * 24 * 60 * 6e4;
 const FINDMY_FEATURE_NAMES = {
   BTR: "Battery Reporting",
   LLC: "Low-power Location Capability",
@@ -722,17 +723,14 @@ class Icloud extends utils.Adapter {
       const msg = (_a = err == null ? void 0 : err.message) != null ? _a : String(err);
       if (msg.startsWith("ACCOUNT_LOCKED")) {
       } else if (msg.startsWith("RATE_LIMITED")) {
-        const retryMinutes = 61;
-        const retryTime = new Date((/* @__PURE__ */ new Date()).getTime() + retryMinutes * 60 * 1e3);
-        this.log.warn(`Apple rate limit detected \u2014 next attempt at ${retryTime.toISOString()}`);
-        this.setTimeout(
-          () => {
-            this.log.info("Rate limit wait time elapsed \u2014 starting another login attempt");
-            this.connectToiCloud().catch(() => {
-            });
-          },
-          retryMinutes * 60 * 1e3
-        );
+        const retryMs = (61 + Math.random() * 10) * 60 * 1e3;
+        const retryTime = new Date(Date.now() + retryMs);
+        this.log.warn(`${msg.replace(/^RATE_LIMITED: /, "")} \u2014 next attempt at ${retryTime.toISOString()}`);
+        this.setTimeout(() => {
+          this.log.info("Rate limit wait time elapsed \u2014 starting another login attempt");
+          this.connectToiCloud().catch(() => {
+          });
+        }, retryMs);
       } else if (msg.startsWith("STALE_SESSION_401")) {
         const humanMsg = msg.replace(/^STALE_SESSION_401: /, "");
         if (this.staleSessionRetryDone) {
@@ -1167,9 +1165,12 @@ class Icloud extends utils.Adapter {
         return !disabledSet.has((_a2 = d.id) != null ? _a2 : "");
       });
       const geocodingActive = ((_b = this.config.geocodingProvider) != null ? _b : "none") !== "none";
-      if (!this.findMyCleanupDone) {
-        await this.cleanupFindMyObjects(allDevices);
+      const cleanupDue = !this.findMyCleanupDone;
+      if (cleanupDue) {
         await this.cleanupDisabledDevices(disabledSet);
+      }
+      await this.cleanupFindMyObjects(allDevices);
+      if (cleanupDue) {
         if (!geocodingActive) {
           await this.cleanupFindMyGeoStates();
         }
@@ -1438,15 +1439,17 @@ class Icloud extends utils.Adapter {
     return nextStr;
   }
   /**
-   * Remove findme device objects (and their children) that are no longer returned by the API.
+   * Remove findme device objects (and their children) that the API has not returned for
+   * FINDMY_MISSING_GRACE_MS. Until then the time of the first miss is kept in `native.missingSince`.
    *
    * @param currentDevices - list of currently active devices
    */
   async cleanupFindMyObjects(currentDevices) {
+    var _a, _b, _c, _d;
     const currentIds = new Set(
       currentDevices.map((d) => {
-        var _a;
-        const apiId = (_a = d.id) != null ? _a : "";
+        var _a2;
+        const apiId = (_a2 = d.id) != null ? _a2 : "";
         if (!apiId) {
           return "";
         }
@@ -1454,15 +1457,34 @@ class Icloud extends utils.Adapter {
         return numericId ? `${this.namespace}.findme.${numericId}` : "";
       }).filter(Boolean)
     );
+    const currentApiIds = new Set(currentDevices.map((d) => d.id).filter(Boolean));
     const existing = await this.getObjectViewAsync("system", "device", {
       startkey: `${this.namespace}.findme.`,
       endkey: `${this.namespace}.findme.\u9999`
     });
     for (const row of existing.rows) {
-      if (!currentIds.has(row.id)) {
-        this.log.info(`FindMy cleanup: removing stale device ${row.id}`);
-        await this.delObjectAsync(row.id, { recursive: true });
+      const missingSince = Number((_b = (_a = row.value) == null ? void 0 : _a.native) == null ? void 0 : _b.missingSince) || 0;
+      if (currentIds.has(row.id)) {
+        if (missingSince) {
+          await this.extendForeignObjectAsync(row.id, { native: { missingSince: 0 } });
+        }
+        continue;
       }
+      const apiId = (_d = (_c = row.value) == null ? void 0 : _c.native) == null ? void 0 : _d.id;
+      if (apiId && !currentApiIds.has(apiId)) {
+        if (!missingSince) {
+          this.log.info(
+            `FindMy: Apple did not return device ${row.id} \u2014 it is removed if it stays missing for ${FINDMY_MISSING_GRACE_MS / 864e5} days`
+          );
+          await this.extendForeignObjectAsync(row.id, { native: { missingSince: Date.now() } });
+          continue;
+        }
+        if (Date.now() - missingSince < FINDMY_MISSING_GRACE_MS) {
+          continue;
+        }
+      }
+      this.log.info(`FindMy cleanup: removing stale device ${row.id}`);
+      await this.delObjectAsync(row.id, { recursive: true });
     }
   }
   /**

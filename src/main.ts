@@ -28,6 +28,12 @@ const SESSION_RECOVERY_RESET_MS = 60 * 60_000;
  * makes Apple lock the account (-20209), so the instance stops instead.
  */
 const SESSION_RECOVERY_MAX_ATTEMPTS = SESSION_RECOVERY_DELAYS_MS.length;
+/**
+ * A Find My device missing from Apple's answer is only removed after this time. Apple occasionally
+ * leaves out all family devices right after a login; deleting the objects at once would destroy the
+ * history and script references of devices that are back with the next answer.
+ */
+const FINDMY_MISSING_GRACE_MS = 7 * 24 * 60 * 60_000;
 
 const FINDMY_FEATURE_NAMES: Record<string, string> = {
     BTR: 'Battery Reporting',
@@ -934,18 +940,18 @@ class Icloud extends utils.Adapter {
             if (msg.startsWith('ACCOUNT_LOCKED')) {
                 // Handled by the 'Error' listener (terminateForLockedAccount) — never retry.
             } else if (msg.startsWith('RATE_LIMITED')) {
-                const retryMinutes = 61; // Apple seems to use a 1-hour rate limit, but we add a buffer to be safe
-                const retryTime = new Date(new Date().getTime() + retryMinutes * 60 * 1000);
-                this.log.warn(`Apple rate limit detected — next attempt at ${retryTime.toISOString()}`);
-                this.setTimeout(
-                    () => {
-                        this.log.info('Rate limit wait time elapsed — starting another login attempt');
-                        this.connectToiCloud().catch(() => {
-                            /* error event is emitted */
-                        });
-                    },
-                    retryMinutes * 60 * 1000,
-                );
+                // Apple seems to use a 1-hour rate limit, but we add a buffer to be safe. The random part
+                // keeps several instances behind one IP from retrying at the same moment — Apple then
+                // lets only the first one through.
+                const retryMs = (61 + Math.random() * 10) * 60 * 1000;
+                const retryTime = new Date(Date.now() + retryMs);
+                this.log.warn(`${msg.replace(/^RATE_LIMITED: /, '')} — next attempt at ${retryTime.toISOString()}`);
+                this.setTimeout(() => {
+                    this.log.info('Rate limit wait time elapsed — starting another login attempt');
+                    this.connectToiCloud().catch(() => {
+                        /* error event is emitted */
+                    });
+                }, retryMs);
             } else if (msg.startsWith('STALE_SESSION_401')) {
                 // The session was stale (e.g. after an adapter update) — clearStaleSession()
                 // has already been called in index.ts, preserving the trustToken.
@@ -1460,9 +1466,13 @@ class Icloud extends utils.Adapter {
             }
             const allDevices = allDevicesUnfiltered.filter(d => !disabledSet.has(d.id ?? ''));
             const geocodingActive = (this.config.geocodingProvider ?? 'none') !== 'none';
-            if (!this.findMyCleanupDone) {
-                await this.cleanupFindMyObjects(allDevices);
+            const cleanupDue = !this.findMyCleanupDone;
+            if (cleanupDue) {
                 await this.cleanupDisabledDevices(disabledSet);
+            }
+            // Every cycle, so that a device that is back loses its "missing" mark again
+            await this.cleanupFindMyObjects(allDevices);
+            if (cleanupDue) {
                 if (!geocodingActive) {
                     await this.cleanupFindMyGeoStates();
                 }
@@ -1770,7 +1780,8 @@ class Icloud extends utils.Adapter {
     }
 
     /**
-     * Remove findme device objects (and their children) that are no longer returned by the API.
+     * Remove findme device objects (and their children) that the API has not returned for
+     * FINDMY_MISSING_GRACE_MS. Until then the time of the first miss is kept in `native.missingSince`.
      *
      * @param currentDevices - list of currently active devices
      */
@@ -1787,15 +1798,36 @@ class Icloud extends utils.Adapter {
                 })
                 .filter(Boolean),
         );
+        const currentApiIds = new Set(currentDevices.map(d => d.id).filter(Boolean));
         const existing = await this.getObjectViewAsync('system', 'device', {
             startkey: `${this.namespace}.findme.`,
             endkey: `${this.namespace}.findme.\u9999`,
         });
         for (const row of existing.rows) {
-            if (!currentIds.has(row.id)) {
-                this.log.info(`FindMy cleanup: removing stale device ${row.id}`);
-                await this.delObjectAsync(row.id, { recursive: true });
+            const missingSince = Number(row.value?.native?.missingSince) || 0;
+            if (currentIds.has(row.id)) {
+                if (missingSince) {
+                    await this.extendForeignObjectAsync(row.id, { native: { missingSince: 0 } });
+                }
+                continue;
             }
+            // Nothing to wait for when the object carries no Apple id, or when the device is present
+            // under another folder id (leftover duplicate).
+            const apiId = row.value?.native?.id as string | undefined;
+            if (apiId && !currentApiIds.has(apiId)) {
+                if (!missingSince) {
+                    this.log.info(
+                        `FindMy: Apple did not return device ${row.id} — it is removed if it stays missing for ${FINDMY_MISSING_GRACE_MS / 86_400_000} days`,
+                    );
+                    await this.extendForeignObjectAsync(row.id, { native: { missingSince: Date.now() } });
+                    continue;
+                }
+                if (Date.now() - missingSince < FINDMY_MISSING_GRACE_MS) {
+                    continue;
+                }
+            }
+            this.log.info(`FindMy cleanup: removing stale device ${row.id}`);
+            await this.delObjectAsync(row.id, { recursive: true });
         }
     }
 
