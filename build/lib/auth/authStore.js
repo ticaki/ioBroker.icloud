@@ -266,7 +266,7 @@ class iCloudAuthenticationStore {
         this[prop] = value;
       }
     }
-    if (!response.headers.get("x-apple-id-session-id")) {
+    if (!this.sessionId) {
       const fallback = response.headers.get("x-apple-session-token");
       if (fallback) {
         this.sessionId = fallback;
