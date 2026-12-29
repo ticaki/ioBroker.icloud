@@ -18,7 +18,9 @@ var __copyProps = (to, from, except, desc) => {
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 var serviceErrors_exports = {};
 __export(serviceErrors_exports, {
+  ERROR_SIGNIN_REFUSED: () => ERROR_SIGNIN_REFUSED,
   classifySecurityKeyVerification: () => classifySecurityKeyVerification,
+  isSigninInitRefused: () => isSigninInitRefused,
   parseServiceErrors: () => parseServiceErrors
 });
 module.exports = __toCommonJS(serviceErrors_exports);
@@ -41,9 +43,15 @@ function classifySecurityKeyVerification(status, body) {
   }
   return "rejected";
 }
+const ERROR_SIGNIN_REFUSED = "-900007";
+function isSigninInitRefused(status, body) {
+  return status === 400 && parseServiceErrors(body).some((e) => String(e == null ? void 0 : e.code) === ERROR_SIGNIN_REFUSED);
+}
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  ERROR_SIGNIN_REFUSED,
   classifySecurityKeyVerification,
+  isSigninInitRefused,
   parseServiceErrors
 });
 //# sourceMappingURL=serviceErrors.js.map

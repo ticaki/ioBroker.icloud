@@ -180,19 +180,22 @@ class iCloudAuthenticationStore {
    * @param account - The iCloud account identifier (e.g. email address).
    */
   loadCookieJar(account) {
-    var _a;
+    var _a, _b;
     const jarPath = this._jarPath(account);
     try {
       const raw = JSON.parse(import_node_fs.default.readFileSync(jarPath, "utf8"));
-      const loaded = import_tough_cookie.CookieJar.deserializeSync(raw);
-      for (const c of (_a = loaded.toJSON().cookies) != null ? _a : []) {
-        try {
-          this.cookieJar.setCookieSync(
-            `${c.key}=${c.value}; Domain=${c.domain}; Path=${c.path || "/"}`,
-            `https://${c.domain}`
-          );
-        } catch {
+      for (const serialized of (_a = raw == null ? void 0 : raw.cookies) != null ? _a : []) {
+        const cookie = import_tough_cookie.Cookie.fromJSON(serialized);
+        if (!(cookie == null ? void 0 : cookie.domain) || !cookie.path) {
+          continue;
         }
+        if (((_b = cookie.expiryTime()) != null ? _b : Infinity) <= Date.now()) {
+          continue;
+        }
+        if (cookie.value === "" || cookie.value === '""') {
+          continue;
+        }
+        void this.cookieJar.store.putCookie(cookie);
       }
       this._log(import__.LogLevel.Debug, "[authStore] Cookie jar loaded from disk");
       return;
@@ -219,6 +222,18 @@ class iCloudAuthenticationStore {
     };
     tryMigrate(`${base}.cookies`, "setup.icloud.com");
     tryMigrate(`${base}.auth-cookies`, "idmsa.apple.com");
+  }
+  /**
+   * Names (never values) of the cookies that would be sent to a URL — for the debug log.
+   *
+   * @param url - The request URL.
+   */
+  cookieNamesFor(url) {
+    try {
+      return this.cookieJar.getCookiesSync(url).map((c) => c.key);
+    } catch {
+      return [];
+    }
   }
   /**
    * Persist the CookieJar to disk.

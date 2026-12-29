@@ -41,7 +41,7 @@ var import_node_path = __toESM(require("node:path"));
 var import_node_crypto = __toESM(require("node:crypto"));
 var import_tough_cookie = require("tough-cookie");
 var import_authStore = require("./auth/authStore");
-var import_iCSRPAuthenticator = require("./auth/iCSRPAuthenticator.js");
+var import_iCSRPAuthenticator = require("./auth/iCSRPAuthenticator");
 var import_serviceErrors = require("./auth/serviceErrors");
 var import_fido2 = require("./auth/fido2");
 var import_consts = require("./consts");
@@ -278,7 +278,9 @@ class iCloudService extends import_node_events.default {
       if (this.authStore.sessionToken) {
         try {
           this._log(LogLevel.Debug, "[auth] Validating existing session token...");
-          const validateResponse = await this.fetch("https://setup.icloud.com/setup/ws/1/validate", {
+          const validateUrl = "https://setup.icloud.com/setup/ws/1/validate";
+          const sentCookies = this.authStore.cookieNamesFor(validateUrl);
+          const validateResponse = await this.fetch(validateUrl, {
             headers: this.authStore.getHeaders(),
             method: "POST",
             body: "null"
@@ -290,6 +292,7 @@ class iCloudService extends import_node_events.default {
               this.accountInfo = await validateResponse.json();
             } catch {
             }
+            this.authStore.saveCookieJar(this.options.username);
             this.authStore.saveSession(this.options.username);
             this._setState("Trusted" /* Trusted */);
             void this._getiCloudCookies();
@@ -297,7 +300,7 @@ class iCloudService extends import_node_events.default {
           }
           this._log(
             LogLevel.Debug,
-            `[auth] Session token invalid (HTTP ${validateResponse.status}) \u2014 doing full signin`
+            `[auth] Session token invalid (HTTP ${validateResponse.status}) \u2014 doing full signin (cookies sent: ${sentCookies.join(", ") || "none"})`
           );
         } catch (e) {
           this._log(LogLevel.Debug, "[auth] Session token check failed:", String(e));
@@ -320,7 +323,9 @@ class iCloudService extends import_node_events.default {
         // always true — matches pyicloud behaviour
       };
       if (this.options.authMethod === "srp") {
-        for (let attempt = 0; attempt < 2; attempt++) {
+        let conflictRetried = false;
+        let refusalRetried = false;
+        for (; ; ) {
           const authenticator = new import_iCSRPAuthenticator.GSASRPAuthenticator(username);
           const initData = await authenticator.getInit();
           this._log(LogLevel.Debug, "[auth] SRP init \u2192 POST", `${import_consts.AUTH_ENDPOINT}signin/init`);
@@ -343,7 +348,32 @@ class iCloudService extends import_node_events.default {
           if (isAccountLockedBody(initBody)) {
             throw accountLockedError(initBody);
           }
-          if (initRaw.status === 409 && attempt === 0) {
+          if ((0, import_serviceErrors.isSigninInitRefused)(initRaw.status, initBody)) {
+            if (!refusalRetried && !initRaw.headers.has("retry-after")) {
+              refusalRetried = true;
+              this._log(
+                LogLevel.Debug,
+                `[auth] SRP init refused by Apple (${import_serviceErrors.ERROR_SIGNIN_REFUSED}) \u2014 repeating it once with the session headers of the refusal`
+              );
+              this.authStore.extractSessionHeaders(initRaw);
+              continue;
+            }
+            this.authStore.clearStaleSession(this.options.username);
+            throw new Error(
+              `RATE_LIMITED: Apple refused to start the login (HTTP 400, Apple error ${import_serviceErrors.ERROR_SIGNIN_REFUSED})`
+            );
+          }
+          if (initRaw.status >= 500) {
+            this.authStore.extractSessionHeaders(initRaw);
+            this.authStore.saveCookieJar(this.options.username);
+            this.authStore.saveSession(this.options.username);
+            this._log(LogLevel.Debug, "[auth] SRP init response body:", initBody.slice(0, 300));
+            throw new Error(
+              `RATE_LIMITED: Apple has temporarily blocked the login (HTTP ${initRaw.status} on signin/init)`
+            );
+          }
+          if (initRaw.status === 409 && !conflictRetried) {
+            conflictRetried = true;
             const staleBody = initBody.slice(0, 200);
             this._log(
               LogLevel.Debug,
@@ -449,6 +479,7 @@ class iCloudService extends import_node_events.default {
               await this.checkPCS();
             } catch {
             }
+            this.authStore.saveCookieJar(this.options.username);
             this.authStore.saveSession(this.options.username);
             this._setState("Ready" /* Ready */);
           } else {
@@ -495,7 +526,7 @@ class iCloudService extends import_node_events.default {
           this.authStore.saveCookieJar(this.options.username);
           this.authStore.saveSession(this.options.username);
           throw new Error(
-            "RATE_LIMITED: Apple has temporarily blocked the login (HTTP 503). Please wait 30\u201360 minutes and try again."
+            "RATE_LIMITED: Apple has temporarily blocked the login (HTTP 503 on signin/complete)"
           );
         }
         throw new Error(`Unexpected login error (HTTP ${authResponse.status}): ${body}`);
@@ -1149,6 +1180,9 @@ class iCloudService extends import_node_events.default {
           } catch (e) {
             this._log(LogLevel.Warning, "Could not get PCS state:", e);
           }
+          if (this.options.username) {
+            this.authStore.saveCookieJar(this.options.username);
+          }
           this._setState("Ready" /* Ready */);
         } else {
           throw new Error("Unable to process cloud setup response!");
@@ -1341,6 +1375,7 @@ class iCloudService extends import_node_events.default {
         } catch {
         }
         if (this.options.username) {
+          this.authStore.saveCookieJar(this.options.username);
           this.authStore.saveSession(this.options.username);
         }
         this._log(LogLevel.Debug, "[keepalive] /validate \u2192 session still valid");

@@ -1,6 +1,6 @@
 /// <reference types="mocha" />
 import { expect } from 'chai';
-import { classifySecurityKeyVerification, parseServiceErrors } from './serviceErrors';
+import { classifySecurityKeyVerification, isSigninInitRefused, parseServiceErrors } from './serviceErrors';
 
 describe('parseServiceErrors', () => {
     it('reads serviceErrors and service_errors', () => {
@@ -54,5 +54,19 @@ describe('classifySecurityKeyVerification', () => {
         expect(classifySecurityKeyVerification(400, '{}')).to.equal('rejected');
         expect(classifySecurityKeyVerification(401, '')).to.equal('rejected');
         expect(classifySecurityKeyVerification(500, '')).to.equal('rejected');
+    });
+});
+
+describe('isSigninInitRefused', () => {
+    const body = JSON.stringify({ iteration: 0, serviceErrors: [{ code: '-900007', suppressDismissal: false }] });
+
+    it('recognises 400 with -900007', () => {
+        expect(isSigninInitRefused(400, body)).to.equal(true);
+    });
+
+    it('ignores other statuses, codes and non-JSON bodies', () => {
+        expect(isSigninInitRefused(503, body)).to.equal(false);
+        expect(isSigninInitRefused(400, '{"serviceErrors":[{"code":"-20101"}]}')).to.equal(false);
+        expect(isSigninInitRefused(400, '<html>')).to.equal(false);
     });
 });

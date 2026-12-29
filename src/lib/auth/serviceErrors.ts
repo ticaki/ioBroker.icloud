@@ -51,3 +51,20 @@ export function classifySecurityKeyVerification(status: number, body: string): '
     }
     return 'rejected';
 }
+
+/** Apple service error code for a sign-in that is refused before the password is even checked. */
+export const ERROR_SIGNIN_REFUSED = '-900007';
+
+/**
+ * True when Apple refuses `POST /appleauth/auth/signin/init` with HTTP 400 and `-900007`.
+ *
+ * For some accounts Apple answers the first init request this way and accepts the next one, provided
+ * it continues the session of the refusal (scnt / session id / cookies of the 400 response). The
+ * web client on icloud.com does the same; see icloudpd #1530 and pyicloud #643.
+ *
+ * @param status - HTTP status of the signin/init response.
+ * @param body - Raw response body of the signin/init response.
+ */
+export function isSigninInitRefused(status: number, body: string): boolean {
+    return status === 400 && parseServiceErrors(body).some(e => String(e?.code) === ERROR_SIGNIN_REFUSED);
+}
