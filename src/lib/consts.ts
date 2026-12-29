@@ -20,7 +20,7 @@ export const DEFAULT_HEADERS = {
 // Requires browser-like UA — python-requests UA gets 404 from this endpoint.
 export const AUTH_HEADERS = {
     'User-Agent': CHROME_USER_AGENT,
-    Accept: 'application/json',
+    Accept: 'application/json, text/javascript',
     'Content-Type': 'application/json',
     Origin: 'https://www.icloud.com',
     Referer: 'https://www.icloud.com/',
@@ -31,6 +31,7 @@ export const AUTH_HEADERS = {
     'X-Apple-OAuth-Require-Grant-Code': 'true',
     'X-Apple-OAuth-Response-Type': 'code',
     'X-Apple-OAuth-Response-Mode': 'web_message',
+    'X-Apple-FD-Client-Info': JSON.stringify({ U: CHROME_USER_AGENT, L: 'en-US', Z: 'GMT+00:00', V: '1.1', F: '' }),
 };
 
 export const AUTH_ENDPOINT = 'https://idmsa.apple.com/appleauth/auth/';

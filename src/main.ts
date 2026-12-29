@@ -914,11 +914,24 @@ class Icloud extends utils.Adapter {
                 this.terminateForLockedAccount(msg);
                 return;
             }
-            const isHandledRetry = msg.startsWith('STALE_SESSION_401') || msg.startsWith('RATE_LIMITED');
+            const isHandledRetry =
+                msg.startsWith('STALE_SESSION_401') ||
+                msg.startsWith('RATE_LIMITED') ||
+                msg.startsWith('CONNECTION_FAILED');
             if (isHandledRetry) {
                 this.log.debug(
                     `iCloud error (will be retried): ${err instanceof Error ? err.stack : JSON.stringify(err)}`,
                 );
+                if (msg.startsWith('RATE_LIMITED')) {
+                    // Here and not in the catch below: after an MFA code the login finishes in the
+                    // background, where no caller awaits the error.
+                    // Apple seems to use a 1-hour rate limit, but we add a buffer to be safe. The random
+                    // part keeps several instances behind one IP from retrying at the same moment —
+                    // Apple then lets only the first one through.
+                    this.scheduleLoginRetry(msg.replace(/^RATE_LIMITED: /, ''), 61 + Math.random() * 10);
+                } else if (msg.startsWith('CONNECTION_FAILED')) {
+                    this.scheduleLoginRetry(msg.replace(/^CONNECTION_FAILED: /, ''), 5);
+                }
             } else {
                 this.log.error(`iCloud authentication error: ${msg}`);
                 this.log.debug(`iCloud error details: ${err instanceof Error ? err.stack : JSON.stringify(err)}`);
@@ -939,19 +952,8 @@ class Icloud extends utils.Adapter {
             const msg = (err as Error)?.message ?? String(err);
             if (msg.startsWith('ACCOUNT_LOCKED')) {
                 // Handled by the 'Error' listener (terminateForLockedAccount) — never retry.
-            } else if (msg.startsWith('RATE_LIMITED')) {
-                // Apple seems to use a 1-hour rate limit, but we add a buffer to be safe. The random part
-                // keeps several instances behind one IP from retrying at the same moment — Apple then
-                // lets only the first one through.
-                const retryMs = (61 + Math.random() * 10) * 60 * 1000;
-                const retryTime = new Date(Date.now() + retryMs);
-                this.log.warn(`${msg.replace(/^RATE_LIMITED: /, '')} — next attempt at ${retryTime.toISOString()}`);
-                this.setTimeout(() => {
-                    this.log.info('Rate limit wait time elapsed — starting another login attempt');
-                    this.connectToiCloud().catch(() => {
-                        /* error event is emitted */
-                    });
-                }, retryMs);
+            } else if (msg.startsWith('RATE_LIMITED') || msg.startsWith('CONNECTION_FAILED')) {
+                // Handled by the 'Error' listener (scheduleLoginRetry).
             } else if (msg.startsWith('STALE_SESSION_401')) {
                 // The session was stale (e.g. after an adapter update) — clearStaleSession()
                 // has already been called in index.ts, preserving the trustToken.
@@ -980,6 +982,23 @@ class Icloud extends utils.Adapter {
             }
             // Do not let the adapter crash — nodemon restarts would hammer Apple's servers
         }
+    }
+
+    /**
+     * Try the login again later.
+     *
+     * @param reason - Why the login failed, for the log.
+     * @param minutes - Time until the next attempt.
+     */
+    private scheduleLoginRetry(reason: string, minutes: number): void {
+        const retryMs = minutes * 60 * 1000;
+        this.log.warn(`${reason} — next attempt at ${new Date(Date.now() + retryMs).toISOString()}`);
+        this.setTimeout(() => {
+            this.log.info('Wait time elapsed — starting another login attempt');
+            this.connectToiCloud().catch(() => {
+                /* error event is emitted */
+            });
+        }, retryMs);
     }
 
     /**

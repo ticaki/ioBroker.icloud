@@ -702,11 +702,16 @@ class Icloud extends utils.Adapter {
         this.terminateForLockedAccount(msg);
         return;
       }
-      const isHandledRetry = msg.startsWith("STALE_SESSION_401") || msg.startsWith("RATE_LIMITED");
+      const isHandledRetry = msg.startsWith("STALE_SESSION_401") || msg.startsWith("RATE_LIMITED") || msg.startsWith("CONNECTION_FAILED");
       if (isHandledRetry) {
         this.log.debug(
           `iCloud error (will be retried): ${err instanceof Error ? err.stack : JSON.stringify(err)}`
         );
+        if (msg.startsWith("RATE_LIMITED")) {
+          this.scheduleLoginRetry(msg.replace(/^RATE_LIMITED: /, ""), 61 + Math.random() * 10);
+        } else if (msg.startsWith("CONNECTION_FAILED")) {
+          this.scheduleLoginRetry(msg.replace(/^CONNECTION_FAILED: /, ""), 5);
+        }
       } else {
         this.log.error(`iCloud authentication error: ${msg}`);
         this.log.debug(`iCloud error details: ${err instanceof Error ? err.stack : JSON.stringify(err)}`);
@@ -722,15 +727,7 @@ class Icloud extends utils.Adapter {
     } catch (err) {
       const msg = (_a = err == null ? void 0 : err.message) != null ? _a : String(err);
       if (msg.startsWith("ACCOUNT_LOCKED")) {
-      } else if (msg.startsWith("RATE_LIMITED")) {
-        const retryMs = (61 + Math.random() * 10) * 60 * 1e3;
-        const retryTime = new Date(Date.now() + retryMs);
-        this.log.warn(`${msg.replace(/^RATE_LIMITED: /, "")} \u2014 next attempt at ${retryTime.toISOString()}`);
-        this.setTimeout(() => {
-          this.log.info("Rate limit wait time elapsed \u2014 starting another login attempt");
-          this.connectToiCloud().catch(() => {
-          });
-        }, retryMs);
+      } else if (msg.startsWith("RATE_LIMITED") || msg.startsWith("CONNECTION_FAILED")) {
       } else if (msg.startsWith("STALE_SESSION_401")) {
         const humanMsg = msg.replace(/^STALE_SESSION_401: /, "");
         if (this.staleSessionRetryDone) {
@@ -753,6 +750,21 @@ class Icloud extends utils.Adapter {
         this.log.debug(`authenticate() exception stack: ${err instanceof Error ? err.stack : String(err)}`);
       }
     }
+  }
+  /**
+   * Try the login again later.
+   *
+   * @param reason - Why the login failed, for the log.
+   * @param minutes - Time until the next attempt.
+   */
+  scheduleLoginRetry(reason, minutes) {
+    const retryMs = minutes * 60 * 1e3;
+    this.log.warn(`${reason} \u2014 next attempt at ${new Date(Date.now() + retryMs).toISOString()}`);
+    this.setTimeout(() => {
+      this.log.info("Wait time elapsed \u2014 starting another login attempt");
+      this.connectToiCloud().catch(() => {
+      });
+    }, retryMs);
   }
   /**
    * Accept updated iCloud terms on the account holder's behalf (config option

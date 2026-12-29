@@ -38,7 +38,7 @@ const DEFAULT_HEADERS = {
 };
 const AUTH_HEADERS = {
   "User-Agent": CHROME_USER_AGENT,
-  Accept: "application/json",
+  Accept: "application/json, text/javascript",
   "Content-Type": "application/json",
   Origin: "https://www.icloud.com",
   Referer: "https://www.icloud.com/",
@@ -48,7 +48,8 @@ const AUTH_HEADERS = {
   "X-Apple-OAuth-Redirect-URI": "https://www.icloud.com",
   "X-Apple-OAuth-Require-Grant-Code": "true",
   "X-Apple-OAuth-Response-Type": "code",
-  "X-Apple-OAuth-Response-Mode": "web_message"
+  "X-Apple-OAuth-Response-Mode": "web_message",
+  "X-Apple-FD-Client-Info": JSON.stringify({ U: CHROME_USER_AGENT, L: "en-US", Z: "GMT+00:00", V: "1.1", F: "" })
 };
 const AUTH_ENDPOINT = "https://idmsa.apple.com/appleauth/auth/";
 const BASE_ENDPOINT = "https://www.icloud.com/";

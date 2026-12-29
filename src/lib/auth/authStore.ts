@@ -267,8 +267,9 @@ export class iCloudAuthenticationStore {
                 (this as any)[prop] = value;
             }
         }
-        // Special fallback: if X-Apple-ID-Session-Id is absent, use X-Apple-Session-Token
-        if (!response.headers.get('x-apple-id-session-id')) {
+        // Fallback while Apple has not sent any X-Apple-ID-Session-Id yet. A known session id must not be
+        // replaced: the two are different values, and Apple refuses the next login with the wrong one.
+        if (!this.sessionId) {
             const fallback = response.headers.get('x-apple-session-token');
             if (fallback) {
                 this.sessionId = fallback;

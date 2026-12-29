@@ -38,6 +38,9 @@ import type { AccountInfo } from './types';
 export type { iCloudAuthenticationStore } from './auth/authStore';
 export type { AccountInfo } from './types';
 
+/** Hosts whose answers carry login state (session headers, cookies) that has to survive a restart. */
+const LOGIN_HOSTS = new Set([AUTH_ENDPOINT, SETUP_ENDPOINT].map(url => new URL(url).hostname));
+
 /** Apple service error code for an account Apple has locked for security reasons. */
 const ERROR_ACCOUNT_LOCKED = '-20209';
 
@@ -73,6 +76,36 @@ function accountLockedError(body: string): Error {
         `ACCOUNT_LOCKED: Apple has locked this Apple Account for security reasons (Apple error ${ERROR_ACCOUNT_LOCKED}): ${body.slice(0, 300)}`,
     );
 }
+
+/** accountLogin answered with a 4xx: Apple does not accept the session token (any more). */
+class AccountLoginRejectedError extends Error {}
+
+/**
+ * Error raised (prefix `RATE_LIMITED:`) for a 5xx during the login — worth another try later.
+ *
+ * @param status - HTTP status of the response
+ * @param step - Login step that failed, for the message
+ */
+function serverError(status: number, step: string): Error {
+    return new Error(`RATE_LIMITED: Apple has temporarily blocked the login (HTTP ${status} on ${step})`);
+}
+
+/**
+ * Mark errors of requests that got no answer at all (fetch rejects with a TypeError) with the prefix
+ * `CONNECTION_FAILED:`, e.g. when the host starts before its network is up.
+ *
+ * @param error - The error that ended the login
+ */
+function asLoginError(error: unknown): unknown {
+    if (error instanceof TypeError && error.message === 'fetch failed') {
+        const cause = (error as { cause?: { code?: string; message?: string } }).cause;
+        return new Error(
+            `CONNECTION_FAILED: Apple cannot be reached (${cause?.code ?? cause?.message ?? 'no answer'})`,
+        );
+    }
+    return error;
+}
+
 export const LogLevel = {
     Debug: 0,
     Info: 1,
@@ -378,8 +411,20 @@ export default class iCloudService extends EventEmitter {
             this.options.dataDirectory = path.join(os.homedir(), '.icloud');
         }
         this.cookieJar = new CookieJar();
-        this.fetch = fetchCookie(globalThis.fetch, this.cookieJar);
         this.authStore = new iCloudAuthenticationStore(this);
+        const cookieFetch = fetchCookie(globalThis.fetch, this.cookieJar);
+        // Like pyicloud's session: every answer of the login hosts updates the session headers and is
+        // written to disk at once, so a restart continues exactly where Apple left off.
+        this.fetch = async (input, init) => {
+            const response = await cookieFetch(input, init);
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            if (this.options.username && LOGIN_HOSTS.has(new URL(url).hostname)) {
+                this.authStore.extractSessionHeaders(response);
+                this.authStore.saveCookieJar(this.options.username);
+                this.authStore.saveSession(this.options.username);
+            }
+            return response;
+        };
     }
     _log(level: number, ...args: unknown[]): void {
         if (typeof this.options.logger === 'function') {
@@ -476,58 +521,20 @@ export default class iCloudService extends EventEmitter {
 
         this._setState(iCloudServiceStatus.Started);
         try {
-            // ── Attempt to reuse existing session token (pyicloud: _validate_token) ────────
-            if (this.authStore.sessionToken) {
-                try {
-                    this._log(LogLevel.Debug, '[auth] Validating existing session token...');
-                    const validateUrl = 'https://setup.icloud.com/setup/ws/1/validate';
-                    const sentCookies = this.authStore.cookieNamesFor(validateUrl);
-                    const validateResponse = await this.fetch(validateUrl, {
-                        headers: this.authStore.getHeaders(),
-                        method: 'POST',
-                        body: 'null',
-                    });
-                    this.authStore.extractSessionHeaders(validateResponse);
-                    if (validateResponse.status === 200) {
-                        this._log(LogLevel.Debug, '[auth] Session token valid — skipping full signin');
-                        try {
-                            this.accountInfo = (await validateResponse.json()) as any;
-                        } catch {
-                            /* ignore */
-                        }
-                        this.authStore.saveCookieJar(this.options.username);
-                        this.authStore.saveSession(this.options.username);
-                        this._setState(iCloudServiceStatus.Trusted);
-                        void this._getiCloudCookies();
-                        return;
-                    }
-                    this._log(
-                        LogLevel.Debug,
-                        `[auth] Session token invalid (HTTP ${validateResponse.status}) — doing full signin (cookies sent: ${sentCookies.join(', ') || 'none'})`,
-                    );
-                } catch (e) {
-                    this._log(LogLevel.Debug, '[auth] Session token check failed:', String(e));
-                }
+            // Same order as pyicloud: reuse the saved session, then renew it with the session and trust
+            // token, and only then sign in with the password.
+            if ((await this._reuseSession()) || (await this._renewSession())) {
+                this._setState(iCloudServiceStatus.Trusted);
+                await this._finishLogin();
+                return;
             }
 
-            // Build signin headers including persisted scnt + session_id (like pyicloud).
-            // Auth cookies (aasp etc.) are sent automatically by the fetch-cookie jar.
-            // Built fresh for every request: Apple hands out a new scnt / session id on the
-            // SRP init response, and signin/complete is rejected when it still carries the
-            // previous one (pyicloud refreshes its header data from every response).
-            const buildSessionAuthHeaders = (): Record<string, string> => ({
-                ...AUTH_HEADERS,
-                'X-Apple-OAuth-State': clientId,
-                // Required since 2026-12-11: without it Apple answers signin/init with a bare
-                // HTML 503 for every account (same fix as pyicloud / icloudpd 1.36.2).
-                'X-Apple-Frame-Id': clientId,
-                ...(this.authStore.scnt ? { scnt: this.authStore.scnt } : {}),
-                ...(this.authStore.sessionId ? { 'X-Apple-ID-Session-Id': this.authStore.sessionId } : {}),
-            });
-
+            // Apple Account identifiers are case-insensitive; sign in with the canonical form. The name as
+            // entered stays in use for the session files.
+            const appleId = username.trim().toLowerCase();
             let authEndpoint = 'signin';
             let authData = {
-                accountName: this.options.username,
+                accountName: appleId,
                 trustTokens: this.authStore.trustToken ? [this.authStore.trustToken] : [],
                 rememberMe: true, // always true — matches pyicloud behaviour
             } as any;
@@ -538,14 +545,15 @@ export default class iCloudService extends EventEmitter {
                 // that session discarded; the trust token survives so MFA can still be skipped.
                 // 400 / -900007 is retried once as well, but the other way round: the retry has to
                 // continue the session of the refusal (see isSigninInitRefused).
+                await this._openSigninPage();
                 let conflictRetried = false;
                 let refusalRetried = false;
                 for (;;) {
-                    const authenticator = new GSASRPAuthenticator(username);
+                    const authenticator = new GSASRPAuthenticator(appleId);
                     const initData = await authenticator.getInit();
                     this._log(LogLevel.Debug, '[auth] SRP init → POST', `${AUTH_ENDPOINT}signin/init`);
                     const initRaw = await this.fetch(`${AUTH_ENDPOINT}signin/init`, {
-                        headers: buildSessionAuthHeaders(),
+                        headers: this.authStore.getMfaHeaders(),
                         method: 'POST',
                         body: JSON.stringify(initData),
                     });
@@ -586,9 +594,7 @@ export default class iCloudService extends EventEmitter {
                         this.authStore.saveCookieJar(this.options.username);
                         this.authStore.saveSession(this.options.username);
                         this._log(LogLevel.Debug, '[auth] SRP init response body:', initBody.slice(0, 300));
-                        throw new Error(
-                            `RATE_LIMITED: Apple has temporarily blocked the login (HTTP ${initRaw.status} on signin/init)`,
-                        );
+                        throw serverError(initRaw.status, 'signin/init');
                     }
                     if (initRaw.status === 409 && !conflictRetried) {
                         conflictRetried = true;
@@ -598,6 +604,7 @@ export default class iCloudService extends EventEmitter {
                             `[auth] SRP init returned 409 (${staleBody}) — discarding stale session and retrying once`,
                         );
                         this.authStore.clearStaleSession(this.options.username);
+                        await this._openSigninPage();
                         continue;
                     }
                     const errBody = initBody.slice(0, 200);
@@ -619,7 +626,7 @@ export default class iCloudService extends EventEmitter {
             const signinUrl = `${AUTH_ENDPOINT + authEndpoint}?isRememberMeEnabled=true`;
             this._log(LogLevel.Debug, '[auth] signin → POST', signinUrl);
             const authResponse = await this.fetch(signinUrl, {
-                headers: buildSessionAuthHeaders(),
+                headers: this.authStore.getMfaHeaders(),
                 method: 'POST',
                 body: JSON.stringify(authData),
             });
@@ -637,8 +644,12 @@ export default class iCloudService extends EventEmitter {
             if (authResponse.status == 200) {
                 this.authStore.saveCookieJar(this.options.username);
                 if (this.authStore.processAuthSecrets(authResponse, this.options.username)) {
-                    this._setState(iCloudServiceStatus.Trusted);
-                    void this._getiCloudCookies();
+                    if (this._requiresMfa(await this._accountLogin())) {
+                        await this._startMfa();
+                    } else {
+                        this._setState(iCloudServiceStatus.Trusted);
+                        await this._finishLogin();
+                    }
                 } else {
                     throw new Error('Unable to process auth response!');
                 }
@@ -647,104 +658,12 @@ export default class iCloudService extends EventEmitter {
                     const body = await authResponse.text();
                     this._log(LogLevel.Debug, '[auth] 409 body:', body);
 
-                    // accountLogin (pyiCloud: _authenticate_with_token) — called immediately after 409.
-                    // pyiCloud does exactly this and nothing else before it.
-                    // Apple sends the HSA2 push notification to trusted devices as a side-effect of this call.
-                    let accountLoginOk = false;
-                    try {
-                        const setupData = {
-                            accountCountryCode: this.authStore.accountCountry,
-                            dsWebAuthToken: this.authStore.sessionToken,
-                            extended_login: true,
-                            trustToken: this.authStore.trustToken ?? '',
-                        };
-                        this._log(
-                            LogLevel.Debug,
-                            '[auth] accountLogin body:',
-                            JSON.stringify({
-                                accountCountryCode: setupData.accountCountryCode,
-                                dsWebAuthToken: setupData.dsWebAuthToken ? '(set)' : '(missing!)',
-                                extended_login: setupData.extended_login,
-                                trustToken: setupData.trustToken ? '(set)' : '(empty)',
-                            }),
-                        );
-                        this._log(LogLevel.Debug, '[auth] POST', SETUP_ENDPOINT, '(accountLogin)');
-                        const setupResp = await this.fetch(SETUP_ENDPOINT, {
-                            headers: DEFAULT_HEADERS,
-                            method: 'POST',
-                            body: JSON.stringify(setupData),
-                        });
-                        this.authStore.extractSessionHeaders(setupResp);
-                        this.authStore.saveCookieJar(this.options.username);
-                        this.authStore.saveSession(this.options.username);
-                        this._log(LogLevel.Debug, '[auth] accountLogin (post-409) status:', setupResp.status);
-                        if (setupResp.status === 200) {
-                            try {
-                                const data = (await setupResp.json()) as AccountInfo;
-                                this.accountInfo = data;
-                                // pyiCloud: requires_2fa = hsaVersion >= 2 && (hsaChallengeRequired || !hsaTrustedBrowser)
-                                // Even a 200 from accountLogin does NOT mean the session is trusted —
-                                // Apple returns 200 with hsaTrustedBrowser=false when 2FA has never been completed.
-                                const requiresMfa =
-                                    (data?.dsInfo?.hsaVersion ?? 0) >= 2 &&
-                                    (data?.hsaChallengeRequired === true || data?.hsaTrustedBrowser === false);
-                                this._log(
-                                    LogLevel.Debug,
-                                    `[auth] accountLogin 200 — hsaTrustedBrowser=${data?.hsaTrustedBrowser}, hsaChallengeRequired=${data?.hsaChallengeRequired}, requiresMfa=${requiresMfa}`,
-                                );
-                                if (!requiresMfa) {
-                                    accountLoginOk = true;
-                                }
-                                // else: accountLoginOk stays false → MfaRequested
-                            } catch {
-                                /* JSON parse failed — fall through to MfaRequested */
-                            }
-                        } else {
-                            await setupResp.text(); // consume body
-                        }
-                    } catch (pushTriggerErr) {
-                        this._log(
-                            LogLevel.Debug,
-                            '[auth] accountLogin (post-409) failed:',
-                            (pushTriggerErr as Error).toString(),
-                        );
-                    }
-
-                    if (accountLoginOk) {
+                    // The trust token usually satisfies the second factor at this point already.
+                    if (await this._renewSession()) {
                         this._log(LogLevel.Debug, '[auth] accountLogin after 409 succeeded — skipping MFA');
-                        try {
-                            await this.checkPCS();
-                        } catch {
-                            /* ignore */
-                        }
-                        this.authStore.saveCookieJar(this.options.username);
-                        this.authStore.saveSession(this.options.username);
-                        this._setState(iCloudServiceStatus.Ready);
+                        await this._finishLogin();
                     } else {
-                        try {
-                            await this._refreshAuthOptions();
-
-                            // After GET /appleauth/auth, explicitly request Apple to push the code
-                            // to trusted devices. Without this PUT call, SRP-authenticated sessions
-                            // do NOT automatically trigger device push notifications.
-                            this._log(
-                                LogLevel.Debug,
-                                '[auth] PUT /appleauth/auth/verify/trusteddevice — requesting device push',
-                            );
-                            const pushResp = await this.fetch(`${AUTH_ENDPOINT}verify/trusteddevice`, {
-                                headers: this.authStore.getMfaHeaders(),
-                                method: 'PUT',
-                            });
-                            this.authStore.extractSessionHeaders(pushResp);
-                            const pushRespText = await pushResp.text();
-                            this._log(
-                                LogLevel.Debug,
-                                `[auth] PUT verify/trusteddevice → ${pushResp.status}: ${pushRespText.slice(0, 300)}`,
-                            );
-                        } catch (e) {
-                            this._log(LogLevel.Debug, '[auth] auth challenge request failed (non-fatal):', String(e));
-                        }
-                        this._setState(iCloudServiceStatus.MfaRequested);
+                        await this._startMfa();
                     }
                 } else {
                     throw new Error('Unable to process auth response (409) — missing session headers!');
@@ -757,10 +676,10 @@ export default class iCloudService extends EventEmitter {
                     throw accountLockedError(fullBody);
                 }
                 const body = fullBody.slice(0, 300);
-                // 401/403/503 are handled below — log at debug to avoid noise in the UI.
+                // 401/403/5xx are handled below — log at debug to avoid noise in the UI.
                 // Any other status is genuinely unexpected and warrants an error.
                 const knownErrorStatus =
-                    authResponse.status === 401 || authResponse.status === 403 || authResponse.status === 503;
+                    authResponse.status === 401 || authResponse.status === 403 || authResponse.status >= 500;
                 this._log(knownErrorStatus ? LogLevel.Debug : LogLevel.Error, '[auth] signin response body:', body);
                 if (authResponse.status == 401 || authResponse.status == 403) {
                     // Clear the stale session (scnt, sessionToken, cookies) but preserve the
@@ -773,21 +692,182 @@ export default class iCloudService extends EventEmitter {
                         `STALE_SESSION_401: Wrong Apple ID, wrong password or a stale session (HTTP ${authResponse.status}): ${body}`,
                     );
                 }
-                if (authResponse.status == 503) {
+                if (authResponse.status >= 500) {
                     // Rate-limited: Apple expects the same scnt on the next attempt → persist it.
                     this.authStore.saveCookieJar(this.options.username);
                     this.authStore.saveSession(this.options.username);
-                    throw new Error(
-                        'RATE_LIMITED: Apple has temporarily blocked the login (HTTP 503 on signin/complete)',
-                    );
+                    throw serverError(authResponse.status, 'signin/complete');
                 }
 
                 throw new Error(`Unexpected login error (HTTP ${authResponse.status}): ${body}`);
             }
         } catch (e) {
-            this._setState(iCloudServiceStatus.Error, e);
+            const error = asLoginError(e);
+            this._setState(iCloudServiceStatus.Error, error);
+            throw error;
+        }
+    }
+
+    /**
+     * Ask Apple whether the saved cookies are still good (pyicloud: _validate_token) and take the
+     * account data from the answer. accountLogin must not follow: /validate only looks at the cookies,
+     * the session token accountLogin needs expires much earlier and is then answered with HTTP 421.
+     *
+     * @returns true when the saved session is valid and trusted.
+     */
+    private async _reuseSession(): Promise<boolean> {
+        const url = 'https://setup.icloud.com/setup/ws/1/validate';
+        const cookies = this.authStore.cookieNamesFor(url);
+        if (!this.authStore.sessionToken || !cookies.includes('X-APPLE-WEBAUTH-TOKEN')) {
+            return false;
+        }
+        this._log(LogLevel.Debug, '[auth] Validating existing session token...');
+        const response = await this.fetch(url, {
+            headers: this.authStore.getHeaders(),
+            method: 'POST',
+            body: 'null',
+        });
+        if (response.status !== 200) {
+            const body = await response.text();
+            if (isAccountLockedBody(body)) {
+                throw accountLockedError(body);
+            }
+            if (response.status >= 500) {
+                // Says nothing about the session — a full signin now would only add to Apple's trouble
+                throw serverError(response.status, 'validate');
+            }
+            this._log(
+                LogLevel.Debug,
+                `[auth] Session token invalid (HTTP ${response.status}) (cookies sent: ${cookies.join(', ')})`,
+            );
+            return false;
+        }
+        const info = (await response.json().catch(() => undefined)) as AccountInfo | undefined;
+        if (!info?.dsInfo || !info.webservices || this._requiresMfa(info)) {
+            this._log(LogLevel.Debug, '[auth] Session valid, but untrusted or without account data');
+            return false;
+        }
+        this._log(LogLevel.Debug, '[auth] Session valid — skipping full signin');
+        this.accountInfo = info;
+        return true;
+    }
+
+    /**
+     * Get a fresh session for the session and trust token (pyicloud: _authenticate_with_token), which
+     * needs neither the password nor a second factor.
+     *
+     * @returns true when Apple accepted the tokens and trusts the session.
+     */
+    private async _renewSession(): Promise<boolean> {
+        if (!this.authStore.sessionToken) {
+            return false;
+        }
+        try {
+            return !this._requiresMfa(await this._accountLogin());
+        } catch (e) {
+            if (e instanceof AccountLoginRejectedError) {
+                this._log(LogLevel.Debug, `[auth] ${e.message} — session token not accepted`);
+                return false;
+            }
             throw e;
         }
+    }
+
+    /**
+     * Load the sign-in page like the web client and pyicloud do before signin/init; it hands out the
+     * session (scnt, session id, cookies) the sign-in then runs in. Not fatal when Apple refuses it.
+     */
+    private async _openSigninPage(): Promise<void> {
+        const clientId = this.authStore.clientId ?? '';
+        const params = new URLSearchParams({
+            frame_id: clientId,
+            skVersion: '7',
+            iframeid: clientId,
+            client_id: AUTH_HEADERS['X-Apple-Widget-Key'],
+            response_type: AUTH_HEADERS['X-Apple-OAuth-Response-Type'],
+            redirect_uri: AUTH_HEADERS['X-Apple-OAuth-Redirect-URI'],
+            response_mode: AUTH_HEADERS['X-Apple-OAuth-Response-Mode'],
+            state: clientId,
+            authVersion: 'latest',
+        });
+        const response = await this.fetch(`${AUTH_ENDPOINT}authorize/signin?${params.toString()}`, {
+            headers: {
+                'User-Agent': AUTH_HEADERS['User-Agent'],
+                Origin: AUTH_HEADERS.Origin,
+                Referer: AUTH_HEADERS.Referer,
+            },
+        });
+        await response.text();
+        this._log(LogLevel.Debug, '[auth] GET authorize/signin →', response.status);
+    }
+
+    /** Fetch the second-factor options, ask for a push to the trusted devices and wait for the user. */
+    private async _startMfa(): Promise<void> {
+        try {
+            await this._refreshAuthOptions();
+
+            // Without this PUT, SRP-authenticated sessions do NOT automatically trigger the push.
+            this._log(LogLevel.Debug, '[auth] PUT /appleauth/auth/verify/trusteddevice — requesting device push');
+            const pushResp = await this.fetch(`${AUTH_ENDPOINT}verify/trusteddevice`, {
+                headers: this.authStore.getMfaHeaders(),
+                method: 'PUT',
+            });
+            const pushRespText = await pushResp.text();
+            this._log(
+                LogLevel.Debug,
+                `[auth] PUT verify/trusteddevice → ${pushResp.status}: ${pushRespText.slice(0, 300)}`,
+            );
+        } catch (e) {
+            this._log(LogLevel.Debug, '[auth] auth challenge request failed (non-fatal):', String(e));
+        }
+        this._setState(iCloudServiceStatus.MfaRequested);
+    }
+
+    /**
+     * True when Apple still wants a second factor for the session an account response describes.
+     * pyiCloud: requires_2fa = hsaVersion >= 2 && (hsaChallengeRequired || !hsaTrustedBrowser).
+     * Even HTTP 200 does NOT mean the session is trusted — Apple returns 200 with
+     * hsaTrustedBrowser=false when 2FA has never been completed.
+     *
+     * @param info - Body of an accountLogin or /validate response.
+     */
+    private _requiresMfa(info: AccountInfo | null | undefined): boolean {
+        return (
+            (info?.dsInfo?.hsaVersion ?? 0) >= 2 &&
+            (info?.hsaChallengeRequired === true || info?.hsaTrustedBrowser === false)
+        );
+    }
+
+    /** Last step of every login once accountInfo is set: PCS state, persist the session, Ready. */
+    private async _finishLogin(): Promise<void> {
+        try {
+            await this.checkPCS();
+        } catch (e) {
+            this._log(LogLevel.Debug, 'Could not get PCS state:', String(e));
+        }
+        if (this.options.username) {
+            this.authStore.saveCookieJar(this.options.username);
+            this.authStore.saveSession(this.options.username);
+        }
+        this._setState(iCloudServiceStatus.Ready);
+    }
+
+    /**
+     * Complete the login after an accepted second factor. Runs in the background: failures are
+     * reported through the Error state and must not surface as an unhandled rejection, which would
+     * crash the adapter.
+     */
+    private _completeMfaLogin(): void {
+        const run = async (): Promise<void> => {
+            if (this.options.trustDevice) {
+                await this._getTrustToken();
+            }
+            if (this._requiresMfa(await this._accountLogin())) {
+                this._log(LogLevel.Warning, 'Apple accepted the login, but does not trust this device');
+            }
+            await this._finishLogin();
+        };
+        run().catch((e: unknown) => this._setState(iCloudServiceStatus.Error, asLoginError(e)));
     }
 
     /**
@@ -1344,11 +1424,7 @@ export default class iCloudService extends EventEmitter {
         this._smsVerification = undefined;
         this._trustedPhones = [];
         this._setState(iCloudServiceStatus.Authenticated);
-        if (this.options.trustDevice) {
-            void this._getTrustToken().then(this._getiCloudCookies.bind(this));
-        } else {
-            void this._getiCloudCookies();
-        }
+        this._completeMfaLogin();
     }
 
     /**
@@ -1384,10 +1460,14 @@ export default class iCloudService extends EventEmitter {
         // permanently wrong whenever the channel guess was off.
         const channels: SecurityCodeChannel[] = [primary, fallback];
 
-        let last: { status: number; body: string } | undefined;
+        let last: { status: number; body: string; repair: boolean } | undefined;
         let accepted = false;
         for (const channel of channels) {
             last = await this._submitSecurityCode(channel, code);
+            if (last.repair) {
+                accepted = true;
+                break;
+            }
             // Device push answers 204, phone verification 200 with a JSON body.
             if (last.status === 204 || last.status === 200) {
                 accepted = true;
@@ -1425,11 +1505,7 @@ export default class iCloudService extends EventEmitter {
         this._smsVerification = undefined;
         this._trustedPhones = [];
         this._setState(iCloudServiceStatus.Authenticated);
-        if (this.options.trustDevice) {
-            void this._getTrustToken().then(this._getiCloudCookies.bind(this));
-        } else {
-            void this._getiCloudCookies();
-        }
+        this._completeMfaLogin();
     }
 
     /**
@@ -1441,7 +1517,7 @@ export default class iCloudService extends EventEmitter {
     private async _submitSecurityCode(
         channel: SecurityCodeChannel,
         code: string,
-    ): Promise<{ status: number; body: string }> {
+    ): Promise<{ status: number; body: string; repair: boolean }> {
         let response: Response;
         if (channel === 'sms') {
             // pyiCloud: _validate_sms_code — trustedPhoneNumber payload incl. nonFTEU, plus the
@@ -1479,7 +1555,11 @@ export default class iCloudService extends EventEmitter {
         this.authStore.extractSessionHeaders(response);
         const body = await response.text();
         this._log(LogLevel.Debug, `[auth] verify ${channel} securitycode → ${response.status}: ${body.slice(0, 2000)}`);
-        return { status: response.status, body };
+        // An accepted SMS code is answered with 412 while Apple wants the account data reviewed
+        // ("account repair"); the login itself continues normally (pyicloud does the same).
+        const repair =
+            channel === 'sms' && response.status === 412 && response.headers.has('x-apple-repair-session-token');
+        return { status: response.status, body, repair };
     }
 
     /**
@@ -1553,58 +1633,41 @@ export default class iCloudService extends EventEmitter {
         }
     }
 
-    private async _getiCloudCookies(): Promise<void> {
-        try {
-            const data = {
+    /**
+     * POST accountLogin: trade the session and trust token for the iCloud cookies and account data.
+     *
+     * @returns Apple's account data, also stored in accountInfo.
+     */
+    private async _accountLogin(): Promise<AccountInfo> {
+        this._log(LogLevel.Debug, '[setup] accountLogin → POST', SETUP_ENDPOINT);
+        const response = await this.fetch(SETUP_ENDPOINT, {
+            headers: DEFAULT_HEADERS,
+            method: 'POST',
+            body: JSON.stringify({
                 accountCountryCode: this.authStore.accountCountry,
                 dsWebAuthToken: this.authStore.sessionToken,
                 extended_login: true,
                 trustToken: this.authStore.trustToken ?? '',
-            };
-            this._log(LogLevel.Debug, '[setup] accountLogin → POST', SETUP_ENDPOINT);
-            const response = await this.fetch(SETUP_ENDPOINT, {
-                headers: DEFAULT_HEADERS,
-                method: 'POST',
-                body: JSON.stringify(data),
-            });
-            this._log(LogLevel.Debug, '[setup] accountLogin response status:', response.status);
-            if (response.status == 200) {
-                if (this.authStore.processCloudSetupResponse(response, this.options.username)) {
-                    try {
-                        this.accountInfo = (await response.json()) as any;
-                        const ai = this.accountInfo as any;
-                        this._log(
-                            LogLevel.Debug,
-                            `[setup] accountLogin: hsaTrustedBrowser=${ai?.hsaTrustedBrowser}, hsaChallengeRequired=${ai?.hsaChallengeRequired}, hsaVersion=${ai?.dsInfo?.hsaVersion}, apps.find=${JSON.stringify(ai?.apps?.find)}, termsUpdateNeeded=${ai?.termsUpdateNeeded}`,
-                        );
-                    } catch (e) {
-                        this._log(LogLevel.Warning, 'Could not get account info:', e);
-                    }
-
-                    try {
-                        await this.checkPCS();
-                    } catch (e) {
-                        this._log(LogLevel.Warning, 'Could not get PCS state:', e);
-                    }
-                    if (this.options.username) {
-                        this.authStore.saveCookieJar(this.options.username);
-                    }
-
-                    this._setState(iCloudServiceStatus.Ready);
-                } else {
-                    throw new Error('Unable to process cloud setup response!');
-                }
-            } else {
-                const body = await response.text().catch(() => '');
-                if (isAccountLockedBody(body)) {
-                    throw accountLockedError(body);
-                }
-                throw new Error(`Invalid status code: ${response.status}`);
+            }),
+        });
+        this._log(LogLevel.Debug, '[setup] accountLogin response status:', response.status);
+        if (response.status !== 200) {
+            const body = await response.text().catch(() => '');
+            if (isAccountLockedBody(body)) {
+                throw accountLockedError(body);
             }
-        } catch (e) {
-            this._setState(iCloudServiceStatus.Error, e);
-            throw e;
+            if (response.status >= 500) {
+                throw serverError(response.status, 'accountLogin');
+            }
+            throw new AccountLoginRejectedError(`accountLogin failed (HTTP ${response.status})`);
         }
+        const info = (await response.json()) as AccountInfo;
+        this.accountInfo = info;
+        this._log(
+            LogLevel.Debug,
+            `[setup] accountLogin: hsaTrustedBrowser=${info?.hsaTrustedBrowser}, hsaChallengeRequired=${info?.hsaChallengeRequired}, hsaVersion=${info?.dsInfo?.hsaVersion}, termsUpdateNeeded=${info?.termsUpdateNeeded}`,
+        );
+        return info;
     }
 
     /**

@@ -47,6 +47,10 @@ The adapter accesses Apple's iCloud services using the same APIs that are used b
 	### **WORK IN PROGRESS**
 -->
 ### **WORK IN PROGRESS**
+* (ticaki) fixed: after a restart with a saved session the adapter crashed into a restart loop with `Invalid status code: 421` when Apple still accepted the session but no longer the session token — the saved session is now used without a further `accountLogin`, and a failing `accountLogin` no longer crashes the adapter
+* (ticaki) changed: the login now takes the same steps as pyicloud — an expired session is first renewed with the saved session and trust token, and the password is only used when Apple does not accept them (refs #142)
+* (ticaki) fixed: the login is tried again after 5 minutes when Apple cannot be reached (e.g. the host starts before its network is up), and after about an hour on any server error during the login, instead of staying offline
+* (ticaki) fixed: a server error during the login no longer leads to an unnecessary MFA request; an SMS code Apple accepts with `HTTP 412` (account data to be reviewed) is no longer reported as wrong
 * (ticaki) fixed: the login no longer fails permanently when Apple refuses its first step (`SRP init failed (400)`, Apple error `-900007`) — the request is repeated once within the same session, as icloud.com does; if Apple refuses again, the adapter retries after about an hour instead of staying offline (refs #142)
 * (ticaki) fixed: a `503` (or any other `5xx`) on the first login step is now retried after about an hour, like a `503` on the second step; the retry time is slightly randomised so that several instances do not hit Apple at the same moment
 * (ticaki) fixed: cookies that Apple had deleted or that had expired came back after an adapter restart and were sent again; the saved cookies are now also kept up to date while the adapter is running
