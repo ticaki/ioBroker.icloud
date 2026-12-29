@@ -370,6 +370,12 @@ export default class iCloudService extends EventEmitter {
      */
     private _trustedPhones: Record<string, unknown>[] = [];
 
+    /**
+     * Set by invalidateSession(): the adapter logs in with a new instance from then on, whose saved
+     * session a late answer to this one must not overwrite.
+     */
+    private _sessionDropped = false;
+
     /** Set after requestSmsMfaCode() — routes provideMfaCode to /verify/phone/securitycode */
     private _smsPhoneNumberId?: number | string;
 
@@ -413,15 +419,20 @@ export default class iCloudService extends EventEmitter {
         this.cookieJar = new CookieJar();
         this.authStore = new iCloudAuthenticationStore(this);
         const cookieFetch = fetchCookie(globalThis.fetch, this.cookieJar);
-        // Like pyicloud's session: every answer of the login hosts updates the session headers and is
-        // written to disk at once, so a restart continues exactly where Apple left off.
+        // Like pyicloud's session: whatever Apple changes is written to disk at once, so a restart
+        // continues exactly where Apple left off. The login hosts send session headers and cookies;
+        // services renew their own cookies (Find My answers HTTP 450 without X-APPLE-WEBAUTH-FMIP).
         this.fetch = async (input, init) => {
             const response = await cookieFetch(input, init);
             const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-            if (this.options.username && LOGIN_HOSTS.has(new URL(url).hostname)) {
-                this.authStore.extractSessionHeaders(response);
-                this.authStore.saveCookieJar(this.options.username);
-                this.authStore.saveSession(this.options.username);
+            if (this.options.username && !this._sessionDropped) {
+                if (LOGIN_HOSTS.has(new URL(url).hostname)) {
+                    this.authStore.extractSessionHeaders(response);
+                    this.authStore.saveCookieJar(this.options.username);
+                    this.authStore.saveSession(this.options.username);
+                } else if (response.headers.has('set-cookie')) {
+                    this.authStore.saveCookieJar(this.options.username);
+                }
             }
             return response;
         };
@@ -2031,6 +2042,7 @@ export default class iCloudService extends EventEmitter {
      * the same session token would just reproduce the identical state.
      */
     invalidateSession(): void {
+        this._sessionDropped = true;
         if (this.options.username) {
             this.authStore.clearStaleSession(this.options.username);
         }

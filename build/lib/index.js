@@ -172,6 +172,11 @@ class iCloudService extends import_node_events.default {
    * should be sent to (requestSmsMfaCode(id) / the admin UI's selector).
    */
   _trustedPhones = [];
+  /**
+   * Set by invalidateSession(): the adapter logs in with a new instance from then on, whose saved
+   * session a late answer to this one must not overwrite.
+   */
+  _sessionDropped = false;
   /** Set after requestSmsMfaCode() — routes provideMfaCode to /verify/phone/securitycode */
   _smsPhoneNumberId;
   /**
@@ -214,10 +219,14 @@ class iCloudService extends import_node_events.default {
     this.fetch = async (input, init) => {
       const response = await cookieFetch(input, init);
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (this.options.username && LOGIN_HOSTS.has(new URL(url).hostname)) {
-        this.authStore.extractSessionHeaders(response);
-        this.authStore.saveCookieJar(this.options.username);
-        this.authStore.saveSession(this.options.username);
+      if (this.options.username && !this._sessionDropped) {
+        if (LOGIN_HOSTS.has(new URL(url).hostname)) {
+          this.authStore.extractSessionHeaders(response);
+          this.authStore.saveCookieJar(this.options.username);
+          this.authStore.saveSession(this.options.username);
+        } else if (response.headers.has("set-cookie")) {
+          this.authStore.saveCookieJar(this.options.username);
+        }
       }
       return response;
     };
@@ -1560,6 +1569,7 @@ class iCloudService extends import_node_events.default {
    * the same session token would just reproduce the identical state.
    */
   invalidateSession() {
+    this._sessionDropped = true;
     if (this.options.username) {
       this.authStore.clearStaleSession(this.options.username);
     }

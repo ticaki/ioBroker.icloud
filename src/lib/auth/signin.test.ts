@@ -294,6 +294,18 @@ describe('sign-in against a simulated Apple', () => {
         });
     });
 
+    it('saves cookies renewed by a service, but not after the session was dropped', async () => {
+        const cookie = (value: string): (() => Response) =>
+            status(200, { 'set-cookie': `X-APPLE-WEBAUTH-FMIP=${value}; Domain=.icloud.com; Path=/` });
+        const service = createService([cookie('first'), cookie('late')]);
+        await service.fetch('https://p01-fmipweb.icloud.com/refreshClient');
+        expect(fs.readFileSync(jarFile(), 'utf8')).to.contain('first');
+
+        service.invalidateSession();
+        await service.fetch('https://p01-fmipweb.icloud.com/refreshClient');
+        expect(fs.existsSync(jarFile())).to.equal(false);
+    });
+
     it('marks an unreachable Apple for a retry', async () => {
         const service = createService([
             () => {
