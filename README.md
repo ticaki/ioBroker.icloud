@@ -46,7 +46,7 @@ The adapter accesses Apple's iCloud services using the same APIs that are used b
 	Placeholder for the next version (at the beginning of the line):
 	### **WORK IN PROGRESS**
 -->
-### **WORK IN PROGRESS**
+### 2.2.1 (2026-12-29)
 * (ticaki) fixed: after a restart with a saved session the adapter crashed into a restart loop with `Invalid status code: 421` when Apple still accepted the session but no longer the session token — the saved session is now used without a further `accountLogin`, and a failing `accountLogin` no longer crashes the adapter
 * (ticaki) changed: the login now takes the same steps as pyicloud — an expired session is first renewed with the saved session and trust token, and the password is only used when Apple does not accept them (refs #142)
 * (ticaki) fixed: the login is tried again after 5 minutes when Apple cannot be reached (e.g. the host starts before its network is up), and after about an hour on any server error during the login, instead of staying offline
@@ -83,9 +83,6 @@ The adapter accesses Apple's iCloud services using the same APIs that are used b
 * (ticaki) new: `calendar.agenda` — every event of a configurable window (days back / days ahead, selectable calendars) as one JSON object keyed by local day, with calendar title and colour and absolute alarm times; rebuilt on every refresh and shortly after midnight, written only when it changes
 * (ticaki) fixed: an event that started before today and is still running (e.g. a multi-day all-day event) no longer disappears from the calendar slots
 * (ticaki) changed: the calendar refresh and `queryCalendarEvents` share one month-by-month fetch
-
-### 2.0.6 (2026-09-10)
-* (ticaki) fixed: an MFA code requested via SMS was rejected with Apple error -21669 ("incorrect verification code") on accounts whose trusted phone number Apple reports with `pushMode: "voice"` — the code was submitted with `mode: "voice"` although Apple had confirmed SMS delivery for the request; the verification now repeats the channel and the phone payload that Apple accepted for the code request
 
 Older changes are listed in [CHANGELOG_OLD.md](CHANGELOG_OLD.md).
 
