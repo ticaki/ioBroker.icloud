@@ -90,7 +90,7 @@ const FINDMY_DEVICE_STATES = [
   { id: "coordinates", name: "Coordinates", type: "string", role: "value.gps" },
   { id: "longitude", name: "Longitude", type: "number", role: "value.gps.longitude" },
   { id: "altitude", name: "Altitude", type: "number", role: "value.gps.elevation" },
-  { id: "horizontalAccuracy", name: "Horizontal Accuracy", type: "number", role: "value" },
+  { id: "horizontalAccuracy", name: "Horizontal Accuracy", type: "number", role: "value.gps.accuracy", unit: "m" },
   { id: "positionType", name: "Position Type", type: "string", role: "text" },
   { id: "locationTimestamp", name: "Location Timestamp", type: "number", role: "value.time" },
   { id: "isOld", name: "Location is Old", type: "boolean", role: "indicator" },
