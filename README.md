@@ -47,7 +47,7 @@ The adapter accesses Apple's iCloud services using the same APIs that are used b
 	### **WORK IN PROGRESS**
 -->
 ### **WORK IN PROGRESS**
-* (ticaki) fixed: the login no longer fails permanently when Apple refuses its first step (`SRP init failed (400)`, Apple error `-900007`) — the request is repeated once within the same session, as icloud.com does; if Apple refuses again, the adapter retries after about an hour instead of staying offline (fixes #142)
+* (ticaki) fixed: the login no longer fails permanently when Apple refuses its first step (`SRP init failed (400)`, Apple error `-900007`) — the request is repeated once within the same session, as icloud.com does; if Apple refuses again, the adapter retries after about an hour instead of staying offline (refs #142)
 * (ticaki) fixed: a `503` (or any other `5xx`) on the first login step is now retried after about an hour, like a `503` on the second step; the retry time is slightly randomised so that several instances do not hit Apple at the same moment
 * (ticaki) fixed: cookies that Apple had deleted or that had expired came back after an adapter restart and were sent again; the saved cookies are now also kept up to date while the adapter is running
 * (ticaki) fixed: Find My devices missing from a single answer (e.g. all family devices right after a login) are no longer deleted at once, but only after they have been missing for 7 days
