@@ -61,10 +61,10 @@ Die Datei hat **immer** diese Struktur:
    a. Blockly.Words['blockname']           → Übersetzungen
    b. Blockly.Sendto.blocks['blockname']   → Toolbox-XML
    c. Blockly.Blocks['blockname']          → Block-UI (init)
-   d. Blockly.JavaScript['blockname']      → Code-Generator
+   d. generators['blockname']              → Code-Generator (forBlock)
 ```
 
-### 3.1 Preamble (immer identisch)
+### 3.1 Preamble (immer identisch, nur Variablennamen anpassen)
 
 ```js
 /* eslint-disable no-undef */
@@ -84,7 +84,13 @@ Blockly.Translate =
         }
         return word;
     };
+
+// Blockly 10+ (JavaScript-Adapter ab 8.5.0) liest Generatoren aus `forBlock`, ältere Editoren kennen es nicht
+var myAdapterGenerators = Blockly.JavaScript.forBlock || Blockly.JavaScript;
 ```
+
+> **Nicht** ungeschützt `Blockly.JavaScript.forBlock['x'] = …` schreiben: In JavaScript-Adaptern vor 8.5.0 (Blockly 9)
+> gibt es `forBlock` nicht, die Zuweisung wirft und der Rest der Datei wird nicht ausgeführt.
 
 ### 3.2 Instanz-Dropdown-Helper (adaptername anpassen)
 
@@ -136,7 +142,6 @@ Blockly.Words['blockname'] = {
 ```js
 Blockly.Sendto.blocks['blockname'] =
     '<block type="blockname">' +
-    '  <field name="INSTANCE"></field>' +
     '  <value name="MESSAGE">' +
     '    <shadow type="text"><field name="TEXT">default</field></shadow>' +
     '  </value>' +
@@ -145,6 +150,7 @@ Blockly.Sendto.blocks['blockname'] =
 
 - Blöcke nach dem ersten mit `'<sep gap="5"></sep>'` voranstellen für optischen Abstand
 - `<shadow>` erzeugt Standard-Werte, die der Nutzer überschreiben kann
+- `<field name="INSTANCE"></field>` nur angeben, wenn das Dropdown eine Option mit leerem Wert hat (`anyLabel`)
 
 ### 3.5 Block-Definition (init)
 
@@ -194,7 +200,7 @@ this.setOutput(true, null);  // Block liefert einen Wert
 ### 3.6 Code-Generator
 
 ```js
-Blockly.JavaScript['blockname'] = function (block) {
+myAdapterGenerators['blockname'] = function (block) {
     var instance = block.getFieldValue('INSTANCE');
     var message = Blockly.JavaScript.valueToCode(block, 'MESSAGE', Blockly.JavaScript.ORDER_ATOMIC);
     var action = block.getFieldValue('ACTION');
@@ -205,11 +211,29 @@ Blockly.JavaScript['blockname'] = function (block) {
     code += '  message: ' + (message || "''") + '\n';
     code += '});\n';
     return code;
-
-    // ODER für Value-Block: gibt [code, ORDER] zurück
-    // return [code, Blockly.JavaScript.ORDER_FUNCTION_CALL];
 };
 ```
+
+**Value-Block:** gibt `[code, ORDER]` zurück und muss auf die Antwort **warten**. `sendTo` liefert nichts zurück, die
+Antwort kommt erst im Callback. Blockly-Skripte laufen in einer async-Funktion, `await` ist also grundsätzlich erlaubt:
+
+```js
+myAdapterGenerators['blockname_get'] = function (block) {
+    var instance = block.getFieldValue('INSTANCE');
+    var name = JSON.stringify(block.getFieldValue('NAME')); // Freitext immer escapen
+
+    var code = '(await new Promise(function (resolve) {\n';
+    code += "  sendTo('adaptername" + instance + "', 'get', { name: " + name + ' }, resolve);\n';
+    code += '}))';
+    return [code, Blockly.JavaScript.ORDER_ATOMIC];
+};
+```
+
+> **Falsch:** Ergebnis im Callback in eine Variable schreiben und diese sofort zurückgeben — das liefert immer `undefined`.
+
+> **Grenze von `await`:** Einige Blöcke packen ihre Eingänge in eine normale Funktion, z. B. „nach Logikwert“, „JSON nach
+> Objekt“, „Setze Attribut“ oder der Callback von „Datei lesen“. Darin kompiliert das Skript mit `await` nicht. Abhilfe
+> für den Nutzer: Ergebnis zuerst in einer Variable speichern und dort die Variable verwenden.
 
 ---
 
@@ -256,17 +280,22 @@ Blockly.JavaScript['blockname'] = function (block) {
 4. [ ] `admin/blockly.js` erstellt mit:
    - [ ] goog-Preamble + Translate-Polyfill
    - [ ] Instanz-Helper-Funktion
-   - [ ] Für jeden Block: Words + Sendto.blocks + Blocks + JavaScript
+   - [ ] Für jeden Block: Words + Sendto.blocks + Blocks + Generator (`forBlock` mit Fallback)
 5. [ ] Alle 11 Sprachen in `Blockly.Words` gepflegt
 6. [ ] `npm run build` — keine Fehler
 7. [ ] `npm run lint` — keine neuen Fehler
-8. [ ] JavaScript-Adapter neu starten → Blöcke prüfen
+8. [ ] `iobroker upload <adapter>` (bzw. `dev-server upload`), Seite des Skript-Editors neu laden → Blöcke prüfen
 
 ---
 
 ## 8. Tipps & Stolpersteine
 
-- **ES5-Syntax verwenden!** `blockly.js` wird im Browser-Kontext geladen — kein TypeScript, kein `const`/`let`, keine Arrow-Functions, kein Template-Literal verwenden. Nur `var`, `function () {}`, String-Konkatenation.
+- **Klassisches Script:** `blockly.js` wird per `<script>` geladen — kein `import`/`export`, kein TypeScript. `const`, Arrow-Functions und Template-Literals sind erlaubt.
+- **Gemeinsamer Namensraum:** Alle Adapter teilen sich eine Seite — Block-Typen und Words immer mit dem Adapternamen präfixen, globale Funktionen und Variablen ebenso (oder die Datei in eine Funktion kapseln). Ein doppeltes `const` auf oberster Ebene bricht die ganze zweite Datei ab.
+- **Freitext escapen:** Werte aus `getFieldValue()` eines `FieldTextInput` mit `JSON.stringify()` in den Code einsetzen. `valueToCode()` liefert bereits Code.
+- **`valueToCode()`** gibt `''` zurück, wenn nichts angeschlossen ist, und **wirft**, wenn es den Input nicht gibt.
+- **`variableDB_` nicht verwenden:** in Blockly 10 entfernt, Nachfolger ist `nameDB_`.
+- **In Blockly 13 entfernt:** u. a. `Blockly.ALIGN_RIGHT` (→ `Blockly.inputs.Align.RIGHT`) und `block.getVars()` (→ `block.getVarModels()`), vollständige Liste in [BLOCKLY_TS.md](https://github.com/ioBroker/ioBroker.javascript/blob/master/BLOCKLY_TS.md).
 - **Blockly.Sendto.blocks** registriert den Block in der Toolbox-Sidebar. Ohne diesen Eintrag erscheint der Block nirgends.
 - **`<sep gap="5"></sep>`** vor dem Toolbox-XML erzeugt einen kleinen Abstand zum vorherigen Block.
 - **Value-Blöcke** (mit `setOutput`) können in anderen Blöcken als Wert verwendet werden — ideal für Abfragen, die ein Ergebnis liefern.
@@ -301,6 +330,8 @@ Blockly.Translate =
         return word;
     };
 
+var myadapterGenerators = Blockly.JavaScript.forBlock || Blockly.JavaScript;
+
 // ── Translations ─────────────────────────────────────────────────────────────
 Blockly.Words['myadapter'] = {
     en: 'My Adapter: Send message', de: 'Mein Adapter: Nachricht senden',
@@ -322,7 +353,6 @@ Blockly.Words['myadapter_help'] = {
 // ── Toolbox XML ──────────────────────────────────────────────────────────────
 Blockly.Sendto.blocks['myadapter'] =
     '<block type="myadapter">' +
-    '  <field name="INSTANCE"></field>' +
     '  <value name="MESSAGE">' +
     '    <shadow type="text"><field name="TEXT">Hello</field></shadow>' +
     '  </value>' +
@@ -363,7 +393,7 @@ Blockly.Blocks['myadapter'] = {
 };
 
 // ── Code Generator ───────────────────────────────────────────────────────────
-Blockly.JavaScript['myadapter'] = function (block) {
+myadapterGenerators['myadapter'] = function (block) {
     var instance = block.getFieldValue('INSTANCE');
     var message = Blockly.JavaScript.valueToCode(block, 'MESSAGE', Blockly.JavaScript.ORDER_ATOMIC);
 
@@ -381,6 +411,6 @@ Blockly.JavaScript['myadapter'] = function (block) {
 
 | Adapter | Komplexität | Besonderheiten |
 |---|---|---|
-| [notification-manager](https://github.com/foxriver76/ioBroker.notification-manager) | Einfach | 1 Block, gutes Minimalbeispiel |
-| [telegram](https://github.com/ioBroker/ioBroker.telegram) | Komplex | Mehrere Blöcke, Mutator, optionale Felder |
-| icloud (dieser Adapter) | Mittel | 4 Blöcke, Dropdowns, Checkboxen, Value+Statement |
+| [notification-manager](https://github.com/foxriver76/ioBroker.notification-manager) | Einfach | 1 Block, Generator noch in der alten Form ohne `forBlock` |
+| [telegram](https://github.com/iobroker-community-adapters/ioBroker.telegram) | Komplex | Mehrere Blöcke, Mutator, optionale Felder |
+| icloud (dieser Adapter) | Mittel | 8 Blöcke, Dropdowns, Checkboxen, Value+Statement |

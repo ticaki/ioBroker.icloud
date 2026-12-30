@@ -41,6 +41,28 @@ function icloudGetInstances(anyLabel) {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
+//  Helper: registry of the code generators
+//  Blockly 10+ (javascript adapter 8.5.0+) reads them from `forBlock`, older editors do not have it
+// ══════════════════════════════════════════════════════════════════════════════
+var icloudGenerators = Blockly.JavaScript.forBlock || Blockly.JavaScript;
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  Helper: code of a value block that waits for the answer of the adapter
+//  Resolves with every answer, also with `{ success: false, error }` or `{ error: 'timeout' }`
+// ══════════════════════════════════════════════════════════════════════════════
+function icloudAwaitResult(instance, command, message, logLevel) {
+    var code = '(await new Promise(function (resolve) {\n';
+    code += "  sendTo('icloud" + instance + "', '" + command + "', " + message + ', function (result) {\n';
+    if (logLevel) {
+        code += '    console.' + logLevel + "('iCloud " + command + ": ' + JSON.stringify(result));\n";
+    }
+    code += '    resolve(result);\n';
+    code += '  });\n';
+    code += '}))';
+    return [code, Blockly.JavaScript.ORDER_ATOMIC];
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
 //  Translations
 // ══════════════════════════════════════════════════════════════════════════════
 
@@ -499,7 +521,7 @@ Blockly.Blocks['icloud_create_reminder'] = {
     },
 };
 
-Blockly.JavaScript['icloud_create_reminder'] = function (block) {
+icloudGenerators['icloud_create_reminder'] = function (block) {
     var instance = block.getFieldValue('INSTANCE');
     var listId = Blockly.JavaScript.valueToCode(block, 'LIST_ID', Blockly.JavaScript.ORDER_ATOMIC);
     var title = Blockly.JavaScript.valueToCode(block, 'TITLE', Blockly.JavaScript.ORDER_ATOMIC);
@@ -586,7 +608,7 @@ Blockly.Blocks['icloud_reminder_action'] = {
     },
 };
 
-Blockly.JavaScript['icloud_reminder_action'] = function (block) {
+icloudGenerators['icloud_reminder_action'] = function (block) {
     var instance = block.getFieldValue('INSTANCE');
     var action = block.getFieldValue('ACTION');
     var reminderId = Blockly.JavaScript.valueToCode(block, 'REMINDER_ID', Blockly.JavaScript.ORDER_ATOMIC);
@@ -702,7 +724,7 @@ Blockly.Blocks['icloud_update_reminder'] = {
     },
 };
 
-Blockly.JavaScript['icloud_update_reminder'] = function (block) {
+icloudGenerators['icloud_update_reminder'] = function (block) {
     var instance = block.getFieldValue('INSTANCE');
     var reminderId = Blockly.JavaScript.valueToCode(block, 'REMINDER_ID', Blockly.JavaScript.ORDER_ATOMIC);
     var newTitle = Blockly.JavaScript.valueToCode(block, 'NEW_TITLE', Blockly.JavaScript.ORDER_ATOMIC);
@@ -794,7 +816,7 @@ Blockly.Blocks['icloud_get_data'] = {
     },
 };
 
-Blockly.JavaScript['icloud_get_data'] = function (block) {
+icloudGenerators['icloud_get_data'] = function (block) {
     var instance = block.getFieldValue('INSTANCE');
     var query = block.getFieldValue('QUERY');
     var listId = Blockly.JavaScript.valueToCode(block, 'LIST_ID', Blockly.JavaScript.ORDER_ATOMIC);
@@ -807,19 +829,7 @@ Blockly.JavaScript['icloud_get_data'] = function (block) {
         msg = '{ contactId: ' + listId + ' }';
     }
 
-    var resultVar = 'icloudResult_' + Blockly.JavaScript.variableDB_.getDistinctName('data', Blockly.Variables.NAME_TYPE);
-
-    var code = '(function () {\n';
-    code += '  var ' + resultVar + ';\n';
-    code += '  sendTo(\'icloud' + instance + "', '" + query + "', " + msg + ', function (result) {\n';
-    if (logLevel) {
-        code += "    console." + logLevel + "('iCloud " + query + ": ' + JSON.stringify(result));\n";
-    }
-    code += '    ' + resultVar + ' = result;\n';
-    code += '  });\n';
-    code += '  return ' + resultVar + ';\n';
-    code += '})()';
-    return [code, Blockly.JavaScript.ORDER_FUNCTION_CALL];
+    return icloudAwaitResult(instance, query, msg, logLevel);
 };
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -979,7 +989,7 @@ Blockly.Blocks['icloud_drive_upload'] = {
     },
 };
 
-Blockly.JavaScript['icloud_drive_upload'] = function (block) {
+icloudGenerators['icloud_drive_upload'] = function (block) {
     var instance = block.getFieldValue('INSTANCE');
     var fileName = Blockly.JavaScript.valueToCode(block, 'FILE_NAME', Blockly.JavaScript.ORDER_ATOMIC);
     var base64 = Blockly.JavaScript.valueToCode(block, 'BASE64', Blockly.JavaScript.ORDER_ATOMIC);
@@ -1049,26 +1059,12 @@ Blockly.Blocks['icloud_drive_get'] = {
     },
 };
 
-Blockly.JavaScript['icloud_drive_get'] = function (block) {
+icloudGenerators['icloud_drive_get'] = function (block) {
     var instance = block.getFieldValue('INSTANCE');
     var filePath = Blockly.JavaScript.valueToCode(block, 'FILE_PATH', Blockly.JavaScript.ORDER_ATOMIC);
     var logLevel = block.getFieldValue('LOG');
 
-    var resultVar = 'icloudDriveResult_' + Blockly.JavaScript.variableDB_.getDistinctName('data', Blockly.Variables.NAME_TYPE);
-
-    var code = '(function () {\n';
-    code += '  var ' + resultVar + ';\n';
-    code += '  sendTo(\'icloud' + instance + "', 'driveGetFile', {\n";
-    code += '    path: ' + (filePath || "''") + '\n';
-    code += '  }, function (result) {\n';
-    if (logLevel) {
-        code += "    console." + logLevel + "('iCloud driveGetFile: ' + JSON.stringify(result));\n";
-    }
-    code += '    ' + resultVar + ' = result;\n';
-    code += '  });\n';
-    code += '  return ' + resultVar + ';\n';
-    code += '})()';
-    return [code, Blockly.JavaScript.ORDER_FUNCTION_CALL];
+    return icloudAwaitResult(instance, 'driveGetFile', '{ path: ' + (filePath || "''") + ' }', logLevel);
 };
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -1298,7 +1294,7 @@ Blockly.Blocks['icloud_calendar_event'] = {
     },
 };
 
-Blockly.JavaScript['icloud_calendar_event'] = function (block) {
+icloudGenerators['icloud_calendar_event'] = function (block) {
     var instance = block.getFieldValue('INSTANCE');
     var action = block.getFieldValue('ACTION');
     var calendarGuid = Blockly.JavaScript.valueToCode(block, 'CALENDAR_GUID', Blockly.JavaScript.ORDER_ATOMIC);
@@ -1433,7 +1429,7 @@ Blockly.Blocks['icloud_calendar_create_result'] = {
     },
 };
 
-Blockly.JavaScript['icloud_calendar_create_result'] = function (block) {
+icloudGenerators['icloud_calendar_create_result'] = function (block) {
     var instance = block.getFieldValue('INSTANCE');
     var calendarGuid = Blockly.JavaScript.valueToCode(block, 'CALENDAR_GUID', Blockly.JavaScript.ORDER_ATOMIC);
     var title = Blockly.JavaScript.valueToCode(block, 'TITLE', Blockly.JavaScript.ORDER_ATOMIC);
@@ -1444,36 +1440,24 @@ Blockly.JavaScript['icloud_calendar_create_result'] = function (block) {
     var alarmMinutes = Blockly.JavaScript.valueToCode(block, 'ALARM_MINUTES', Blockly.JavaScript.ORDER_ATOMIC);
     var logLevel = block.getFieldValue('LOG');
 
-    var resultVar =
-        'icloudCalResult_' +
-        Blockly.JavaScript.variableDB_.getDistinctName('data', Blockly.Variables.NAME_TYPE);
-
-    var code = '(function () {\n';
-    code += '  var ' + resultVar + ';\n';
-    code += '  sendTo(\'icloud' + instance + "', 'createCalendarEvent', {\n";
-    code += '    calendarGuid: ' + (calendarGuid || "''") + ',\n';
-    code += '    title: ' + (title || "''") + ',\n';
-    code += '    startDate: ' + (startDate || '0') + ',\n';
-    code += '    endDate: ' + (endDate || '0') + ',\n';
-    code += '    allDay: ' + allDay + ',\n';
+    var message = '{\n';
+    message += '    calendarGuid: ' + (calendarGuid || "''") + ',\n';
+    message += '    title: ' + (title || "''") + ',\n';
+    message += '    startDate: ' + (startDate || '0') + ',\n';
+    message += '    endDate: ' + (endDate || '0') + ',\n';
+    message += '    allDay: ' + allDay + ',\n';
     if (location) {
-        code += '    location: ' + location + ' || undefined,\n';
+        message += '    location: ' + location + ' || undefined,\n';
     }
     if (alarmMinutes) {
-        code +=
+        message +=
             '    alarms: (' +
             alarmMinutes +
             ' > 0) ? [{ before: true, minutes: ' +
             alarmMinutes +
             ', hours: 0, days: 0, weeks: 0, seconds: 0 }] : undefined,\n';
     }
-    code += '  }, function (result) {\n';
-    if (logLevel) {
-        code += "    console." + logLevel + "('iCloud createCalendarEvent: ' + JSON.stringify(result));\n";
-    }
-    code += '    ' + resultVar + ' = result;\n';
-    code += '  });\n';
-    code += '  return ' + resultVar + ';\n';
-    code += '})()';
-    return [code, Blockly.JavaScript.ORDER_FUNCTION_CALL];
+    message += '  }';
+
+    return icloudAwaitResult(instance, 'createCalendarEvent', message, logLevel);
 };

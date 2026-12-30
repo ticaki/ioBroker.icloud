@@ -46,6 +46,10 @@ The adapter accesses Apple's iCloud services using the same APIs that are used b
 	Placeholder for the next version (at the beginning of the line):
 	### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+* (ticaki) fixed: the Blockly blocks "Get data", "iCloud Drive: Get file" and "iCloud Calendar: Create event (with result)" work now — with JavaScript adapter 8.5.0 or newer no code could be generated for them, before that they always returned `undefined`; they now wait for the answer of the adapter (inside blocks such as "toBoolean" or "JSON to object" store the answer in a variable first)
+* (ticaki) changed: the Blockly blocks register their generators in `forBlock`, as Blockly 10 and newer expects
+
 ### 2.2.1 (2026-12-29)
 * (ticaki) fixed: after a restart with a saved session the adapter crashed into a restart loop with `Invalid status code: 421` when Apple still accepted the session but no longer the session token — the saved session is now used without a further `accountLogin`, and a failing `accountLogin` no longer crashes the adapter
 * (ticaki) changed: the login now takes the same steps as pyicloud — an expired session is first renewed with the saved session and trust token, and the password is only used when Apple does not accept them (refs #142)
